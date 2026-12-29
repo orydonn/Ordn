@@ -5,6 +5,8 @@ import { ElectronPage } from './electron-page.mjs'
 import { addressURL, shortcut } from './omnibox.mjs'
 import { webURL, site, ensure } from './state.mjs'
 
+const autoFillFields = new Set(['input-password', 'input-email', 'input-text', 'input-telephone'])
+
 const guestPreferences = {
   sandbox: true,
   contextIsolation: true,
@@ -318,7 +320,7 @@ export class DesktopWindows extends Windows {
         this.send('found', { count: result.matches, active: result.activeMatchOrdinal })
     })
     wc.on('context-menu', (_e, params) => {
-      if (!live() || this.selected !== tab || this.overlay) return
+      if (!live() || this.selected !== tab || this.activeView !== view || this.overlay) return
       const items = []
       if (params.linkURL && this.permitted(ctx, params.linkURL))
         items.push(
@@ -348,7 +350,21 @@ export class DesktopWindows extends Windows {
           },
           { label: 'Обновить', click: () => wc.reload() },
         )
-      Menu.buildFromTemplate(items).popup({ window: this.win })
+      const popup = { window: this.win }
+      // AppKit adds AutoFill for the supplied frame. Dedicated login tabs are always user-only.
+      if (
+        process.platform === 'darwin' &&
+        (!s.enabled || ctx.login) &&
+        params.isEditable &&
+        autoFillFields.has(params.formControlType) &&
+        tab.committed.startsWith('https://') &&
+        tab.committed === params.pageURL &&
+        tab.committed === wc.getURL() &&
+        params.frame === wc.mainFrame &&
+        params.frame === wc.focusedFrame
+      )
+        popup.frame = params.frame
+      Menu.buildFromTemplate(items).popup(popup)
     })
     wc.once('destroyed', () => this.detach(tab))
     return tab.page

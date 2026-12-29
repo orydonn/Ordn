@@ -26,7 +26,7 @@ if (process.versions.electron) {
     })
 } else {
   const { default: test } = await import('node:test')
-  test('desktop placeholders, cached presentation and live background pages', async () => {
+  test('desktop placeholders, cached presentation, background pages and manual AutoFill', async () => {
     const { default: binary } = await import('electron')
     const dir = await mkdtemp(join(tmpdir(), 'agent-tabs-'))
     const { PATH, LANG, DISPLAY, WAYLAND_DISPLAY, XDG_RUNTIME_DIR } = process.env
@@ -92,7 +92,9 @@ async function verify() {
       failed = true
       return Response.error()
     }
-    return new Response('<!doctype html><title>First</title>', { headers: { 'Content-Type': 'text/html' } })
+    return new Response('<!doctype html><title>First</title><input type="password">', {
+      headers: { 'Content-Type': 'text/html' },
+    })
   })
   const [first] = windows.webTabs(i)
   assert.equal(s.selected, 'chat')
@@ -195,8 +197,69 @@ async function verify() {
   assert.equal(updates, atSwitch)
   await windows.start(i)
   assert.equal(info().title, 'Background')
+  await checkAutoFill(windows, wc, origin)
   await windows.close()
   assert.equal(s.tabs.size, 0)
   assert.equal(windows.activeView, null)
   win.destroy()
+}
+
+async function checkAutoFill(windows, wc, origin) {
+  const { Menu } = await import('electron')
+  const s = windows.active
+  const original = Menu.prototype.popup
+  let shown
+  // Inspect the options without opening macOS Passwords or displaying a menu.
+  Menu.prototype.popup = (options) => {
+    shown = options
+  }
+  const expected = (contents) => (process.platform === 'darwin' ? contents.mainFrame : undefined)
+  function menu(contents, overrides = {}) {
+    shown = undefined
+    contents.emit(
+      'context-menu',
+      {},
+      {
+        frame: contents.mainFrame,
+        pageURL: contents.getURL(),
+        formControlType: 'input-password',
+        isEditable: true,
+        ...overrides,
+      },
+    )
+    assert.equal(shown.window, windows.win)
+    return shown.frame
+  }
+  try {
+    await wc.executeJavaScript('document.querySelector("input").focus()')
+    assert.equal(s.enabled, true)
+    assert.equal(menu(wc), undefined)
+    s.enabled = false
+    assert.equal(menu(wc), expected(wc))
+    assert.equal(menu(wc, { formControlType: 'input-email' }), expected(wc))
+    assert.equal(menu(wc, { formControlType: 'input-search' }), undefined)
+    assert.equal(menu(wc, { isEditable: false }), undefined)
+    assert.equal(menu(wc, { frame: null }), undefined)
+    assert.equal(menu(wc, { pageURL: origin + '/stale' }), undefined)
+
+    s.enabled = true
+    const login = windows.context(s, { id: 'isolated', origin }, true)
+    const form = () => new Response('<input type="password">', { headers: { 'Content-Type': 'text/html' } })
+    login.partition.protocol.handle('https', form)
+    login.partition.protocol.handle('http', form)
+    windows.openIn(login, origin, true)
+    const isolated = windows.selected.page.webContents
+    await once(isolated, 'did-stop-loading')
+    await isolated.executeJavaScript('document.querySelector("input").focus()')
+    assert.equal(isolated.focusedFrame, isolated.mainFrame)
+    assert.equal(menu(isolated, { frame: wc.mainFrame }), undefined)
+    assert.equal(menu(isolated), expected(isolated))
+    await isolated.loadURL('http://demo.invalid/login')
+    await isolated.executeJavaScript('document.querySelector("input").focus()')
+    assert.equal(isolated.focusedFrame, isolated.mainFrame)
+    assert.equal(menu(isolated), undefined)
+  } finally {
+    Menu.prototype.popup = original
+    s.enabled = true
+  }
 }
