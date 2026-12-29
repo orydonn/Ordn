@@ -1,0 +1,24 @@
+node_modules/
+.DS_Store
+.env*
+*.log
+.cache/
+*.local
+profiles/
+dist/
+dist-*/
+__pycache__/
+*.pyc
+
+# Local browser data and credentials
+.agent-browser/
+instances.json
+instances.json.new
+control.sock
+Partitions/
+.npmrc
+*.pem
+*.p12
+*.key
+*.mobileprovision
+*.xcuserstate

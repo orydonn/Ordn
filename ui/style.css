@@ -1,0 +1,498 @@
+* {
+  box-sizing: border-box;
+}
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#fff, #202123);
+  --side: light-dark(#f3f4f6, #191a1c);
+  --line: light-dark(#dedfe4, #383a40);
+  --muted: light-dark(#626979, #a4a8b4);
+  --ink: light-dark(#202431, #e9e9eb);
+  --accent: light-dark(#2b59c4, #94b5ff);
+  --tint: light-dark(#e2e8fa, #29344b);
+  --warn: light-dark(#aa4324, #f6ae95);
+  --ok: light-dark(#1d8b63, #4dd09a);
+  font:
+    14px -apple-system,
+    BlinkMacSystemFont,
+    'Segoe UI',
+    sans-serif;
+  color: var(--ink);
+  background: var(--bg);
+}
+body {
+  margin: 0;
+  display: grid;
+  grid-template-columns: 246px 1fr;
+  height: 100dvh;
+  overflow: hidden;
+}
+button,
+select,
+input,
+textarea {
+  font: inherit;
+  color: inherit;
+  min-width: 0;
+}
+button,
+select {
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  border-radius: 7px;
+  padding: 8px 10px;
+  font-size: 13px;
+  font-weight: 510;
+}
+button:hover,
+select:hover {
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
+}
+button:disabled,
+select:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+button.strong,
+#create {
+  background: var(--ink);
+  color: var(--bg);
+  padding: 9px 14px;
+}
+button.strong:hover,
+#create:hover {
+  opacity: 0.85;
+}
+button.danger,
+#failure,
+#notice {
+  color: var(--warn);
+}
+button:focus-visible,
+select:focus-visible,
+input:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--accent);
+}
+.brand,
+header,
+footer,
+.row,
+.inst,
+.hints,
+.dialogTitle,
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+aside,
+main,
+.heading,
+nav,
+.vbox {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+aside {
+  background: var(--side);
+  border-right: 1px solid var(--line);
+  padding: 16px 10px 10px;
+  gap: 3px;
+}
+aside button {
+  text-align: left;
+}
+.brand {
+  font-weight: 650;
+  font-size: 15px;
+  margin: 2px 8px 18px;
+}
+nav {
+  flex: 1;
+  overflow: auto;
+  gap: 5px;
+  margin: 16px 0;
+}
+.inst {
+  gap: 0;
+  flex-shrink: 0;
+}
+.inst button:first-child {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 12px minmax(0, 1fr);
+  align-items: center;
+  text-align: left;
+  gap: 3px 6px;
+}
+.inst b {
+  font-weight: 570;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.inst small {
+  grid-column: 2;
+}
+.inst.active {
+  border-radius: 8px;
+  background: var(--tint);
+}
+.dot {
+  height: 8px;
+  width: 8px;
+  border-radius: 100%;
+  border: 1px solid var(--muted);
+}
+.open .dot {
+  background: var(--muted);
+}
+.busy .dot {
+  border-color: var(--ok);
+  background: var(--ok);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 15%, transparent);
+}
+.thread {
+  font-weight: 430;
+  margin-left: 19px;
+  display: flex;
+  justify-content: space-between;
+  padding: 6px 10px;
+  align-items: center;
+}
+.thread.on {
+  color: var(--accent);
+  font-weight: 600;
+}
+.thread span {
+  font-size: 11px;
+  color: var(--ok);
+}
+main {
+  background: var(--bg);
+}
+header {
+  border-bottom: 1px solid var(--line);
+  padding: 12px 20px;
+  min-height: 64px;
+}
+.heading {
+  gap: 3px;
+  flex: 1;
+}
+.heading b {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#status,
+small,
+.hints {
+  font-size: 12px;
+  color: var(--muted);
+}
+#control {
+  background: var(--tint);
+  color: var(--accent);
+}
+#chat {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 32px max(24px, calc((100% - 750px) / 2));
+}
+.empty {
+  height: 100%;
+  min-height: 130px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  text-align: center;
+  max-width: 440px;
+  margin: auto;
+}
+.empty h1 {
+  font-size: 24px;
+  letter-spacing: -0.7px;
+  margin: 0 0 12px;
+}
+.empty p {
+  max-width: 350px;
+  margin: 0;
+  color: var(--muted);
+  line-height: 1.55;
+}
+.msg {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.62;
+  font-size: 15px;
+  margin: 0 auto 23px 0;
+}
+.msg.user {
+  padding: 10px 15px;
+  border-radius: 14px 14px 3px 14px;
+  background: var(--side);
+  width: fit-content;
+  margin-left: auto;
+  margin-right: 0;
+  max-width: 86%;
+}
+.bottom {
+  padding: 0 22px 10px;
+  max-width: 800px;
+  width: 100%;
+  margin: auto;
+}
+#send {
+  border: 1px solid var(--line);
+  padding: 12px;
+  border-radius: 16px;
+  box-shadow: 0 4px 14px #00000007;
+}
+#send:focus-within {
+  border-color: var(--accent);
+}
+textarea {
+  display: block;
+  width: 100%;
+  resize: vertical;
+  max-height: 34dvh;
+  background: transparent;
+  border: 0;
+  font-size: 15px;
+  line-height: 1.55;
+}
+textarea:focus-visible {
+  outline: 0;
+}
+footer {
+  margin-top: 10px;
+  flex-wrap: wrap;
+}
+footer button {
+  margin-left: auto;
+}
+footer select {
+  max-width: 200px;
+  background: var(--side);
+}
+label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+input[type='checkbox'] {
+  accent-color: var(--accent);
+  width: 15px;
+  height: 15px;
+  flex: none;
+  margin: 0;
+}
+#notice:not(:empty),
+#failure:not(:empty) {
+  padding: 12px 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.hints {
+  justify-content: space-between;
+  margin-top: 3px;
+  line-height: 1.4;
+}
+.hints button {
+  font-size: 12px;
+  flex-shrink: 0;
+}
+dialog {
+  background: var(--bg);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 15px;
+  max-width: min(94%, 510px);
+  width: 100%;
+  max-height: 87dvh;
+  box-shadow: 0 20px 70px #0003;
+  padding: 21px;
+}
+dialog::backdrop {
+  background: #1219275c;
+}
+h2 {
+  font-size: 19px;
+  letter-spacing: -0.4px;
+  margin: 0;
+}
+.dialogTitle {
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+#close {
+  font-size: 20px;
+  line-height: 1;
+}
+dialog p {
+  line-height: 1.5;
+  font-size: 13px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+dialog h3 {
+  margin: 18px 0 10px;
+  font-size: 14px;
+  font-weight: 600;
+}
+dialog input:not([type='checkbox']),
+dialog select {
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--side);
+  border: 1px solid var(--line);
+  width: 100%;
+}
+dialog form,
+dialog #body {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+dialog p {
+  margin: 0 0 5px;
+}
+dialog input[readonly] {
+  font-family: monospace;
+  font-size: 12px;
+}
+.row {
+  justify-content: space-between;
+  overflow-wrap: anywhere;
+  flex-wrap: wrap;
+}
+.row button {
+  background: var(--side);
+  flex-shrink: 0;
+}
+.row .vbox {
+  gap: 4px;
+  flex: 1;
+}
+.row small {
+  overflow-wrap: anywhere;
+}
+.actions {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+.field {
+  align-items: flex-start;
+  flex-direction: column;
+}
+.field label {
+  width: 100%;
+}
+@media (max-width: 780px) {
+  body {
+    grid-template-columns: 182px 1fr;
+  }
+  header {
+    padding: 8px;
+    gap: 3px;
+    flex-wrap: wrap;
+  }
+  .heading {
+    min-width: 110px;
+  }
+  .bottom {
+    padding: 0 9px 5px;
+  }
+  .brand {
+    font-size: 13px;
+  }
+  #chat {
+    padding: 16px;
+  }
+  .hints span {
+    font-size: 11px;
+  }
+  footer {
+    gap: 5px;
+  }
+}
+@media (max-width: 540px) {
+  body {
+    display: flex;
+    flex-direction: column;
+  }
+  aside {
+    max-height: 130px;
+    padding: 5px;
+    flex-direction: row;
+    align-items: center;
+    overflow: auto;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: none;
+  }
+  nav {
+    flex-direction: row;
+    order: 4;
+    flex: 1 0 100%;
+    margin: 2px;
+    min-height: 48px;
+  }
+  nav button {
+    white-space: nowrap;
+  }
+  .thread {
+    margin: 0;
+  }
+  main {
+    flex: 1;
+  }
+  header {
+    min-height: 48px;
+  }
+  header button,
+  aside button,
+  #create {
+    font-size: 11px;
+    padding: 6px;
+  }
+  textarea {
+    height: 58px;
+  }
+  .empty h1 {
+    font-size: 19px;
+  }
+}
+.tabs {
+  border-top: 1px solid var(--line);
+  margin: 4px 0;
+  padding-top: 4px;
+}
+.tabs button {
+  width: calc(100% - 19px);
+}
+.webTab div,
+.webTab small {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+.webTab,
+.external {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  overflow-wrap: anywhere;
+}

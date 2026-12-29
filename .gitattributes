@@ -1,0 +1,2 @@
+# A single space is meaningful on empty context lines of unified patches.
+*.patch -text whitespace=-blank-at-eol

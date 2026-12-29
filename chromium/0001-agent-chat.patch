@@ -1,0 +1,305 @@
+diff --git a/chrome/browser/ui/startup/BUILD.gn b/chrome/browser/ui/startup/BUILD.gn
+index 8318ebe4beafe71d27db917e70eb2029a162fa61..1244e00f22715d4fc44b27286d56af89cc136a80 100644
+--- a/chrome/browser/ui/startup/BUILD.gn
++++ b/chrome/browser/ui/startup/BUILD.gn
+@@ -29,6 +29,10 @@ source_set("startup_tab") {
+   ]
+ 
+   public_deps = [ "//url" ]
++  deps = [
++    "//base",
++    "//chrome/common:non_code_constants",
++  ]
+ }
+ 
+ source_set("startup") {
+diff --git a/chrome/browser/ui/startup/startup_browser_creator_impl.cc b/chrome/browser/ui/startup/startup_browser_creator_impl.cc
+index 76fae29e58107f66ffc0539387735647c212f336..bc48ebcf12cf7217b4464753603abe895eaa0dd5 100644
+--- a/chrome/browser/ui/startup/startup_browser_creator_impl.cc
++++ b/chrome/browser/ui/startup/startup_browser_creator_impl.cc
+@@ -635,6 +635,18 @@ StartupBrowserCreatorImpl::DetermineStartupTabs(
+     bool whats_new_enabled) {
+   StartupTabs tabs =
+       provider.GetCommandLineTabs(*command_line_, cur_dir_, profile_);
++  GURL agent_chat;
++  if (process_startup == chrome::startup::IsProcessStartup::kYes &&
++      !is_incognito_or_guest && !is_post_crash_launch) {
++    agent_chat = StartupTab::GetAgentChatURL(*command_line_);
++    if (agent_chat.is_valid()) {
++      // The launcher may also pass the same URL as a positional argument.
++      std::erase_if(tabs, [&agent_chat](const StartupTab& tab) {
++        return tab.url == agent_chat;
++      });
++      tabs.emplace(tabs.begin(), agent_chat, StartupTab::Type::kPinned);
++    }
++  }
+   LaunchResult launch_result =
+       tabs.empty() ? LaunchResult::kNormally : LaunchResult::kWithGivenUrls;
+ 
+@@ -664,6 +676,11 @@ StartupBrowserCreatorImpl::DetermineStartupTabs(
+   PrependTabs(reset_tabs, &tabs);
+ 
+   StartupTabs pinned_tabs = provider.GetPinnedTabs(*command_line_, profile_);
++  if (agent_chat.is_valid()) {
++    std::erase_if(pinned_tabs, [&agent_chat](const StartupTab& tab) {
++      return tab.url == agent_chat;
++    });
++  }
+ 
+   if (launch_result == LaunchResult::kNormally) {
+     // An initial preferences file provided with this distribution may specify
+diff --git a/chrome/browser/ui/startup/startup_browser_creator_impl.h b/chrome/browser/ui/startup/startup_browser_creator_impl.h
+index b7e85dab47c643fcd33b9a8acd8eca4684af0494..e888f05a1753f9071e6712ee42e3dbb5e85829a3 100644
+--- a/chrome/browser/ui/startup/startup_browser_creator_impl.h
++++ b/chrome/browser/ui/startup/startup_browser_creator_impl.h
+@@ -101,6 +101,10 @@ class StartupBrowserCreatorImpl {
+  private:
+   FRIEND_TEST_ALL_PREFIXES(BrowserTest, RestorePinnedTabs);
+   FRIEND_TEST_ALL_PREFIXES(BrowserTest, AppIdSwitch);
++  FRIEND_TEST_ALL_PREFIXES(StartupBrowserCreatorImplTest,
++                           AgentChatPinsOnceAndKeepsOtherTabs);
++  FRIEND_TEST_ALL_PREFIXES(StartupBrowserCreatorImplTest,
++                           AgentChatOnlyAtRegularStartup);
+   FRIEND_TEST_ALL_PREFIXES(StartupBrowserCreatorImplTest, DetermineStartupTabs);
+   FRIEND_TEST_ALL_PREFIXES(StartupBrowserCreatorImplTest,
+                            DetermineStartupTabs_DeduplicatePinnedTabs);
+diff --git a/chrome/browser/ui/startup/startup_browser_creator_impl_unittest.cc b/chrome/browser/ui/startup/startup_browser_creator_impl_unittest.cc
+index 53f91a6f72bdd0767382fe04d374c6810e8bc1ff..7fdc53114370db6850b2098db974bb497a829f05 100644
+--- a/chrome/browser/ui/startup/startup_browser_creator_impl_unittest.cc
++++ b/chrome/browser/ui/startup/startup_browser_creator_impl_unittest.cc
+@@ -8,9 +8,11 @@
+ #include <vector>
+ 
+ #include "base/command_line.h"
++#include "base/files/file_path.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/prefs/session_startup_pref.h"
+ #include "chrome/browser/ui/startup/startup_tab_provider.h"
++#include "chrome/common/chrome_switches.h"
+ #include "chrome/common/chrome_version.h"
+ #include "chrome/common/url_constants.h"
+ #include "components/signin/public/base/signin_switches.h"
+@@ -193,6 +195,92 @@ class StartupBrowserCreatorImplTest : public testing::Test {
+   StartupBrowserCreatorImplTest() = default;
+ };
+ 
++namespace {
++
++constexpr char kChatUrl[] = "http://127.0.0.1:51312/chat";
++
++void SetAgentDirectory(base::CommandLine& command_line) {
++#if BUILDFLAG(IS_WIN)
++  command_line.AppendSwitchASCII(switches::kUserDataDir, "C:/agent-test");
++#else
++  command_line.AppendSwitchASCII(switches::kUserDataDir, "/tmp/agent-test");
++#endif
++}
++
++class ChatTabProvider : public FakeStartupTabProvider {
++ public:
++  ChatTabProvider() : FakeStartupTabProvider(0) {}
++
++  StartupTabs GetCommandLineTabs(const base::CommandLine&,
++                                 const base::FilePath&,
++                                 Profile*) const override {
++    return {StartupTab(GURL("about:blank")), StartupTab(GURL(kChatUrl))};
++  }
++
++  StartupTabs GetPinnedTabs(const base::CommandLine&, Profile*) const override {
++    return {StartupTab(GURL(kChatUrl), StartupTab::Type::kPinned),
++            StartupTab(GURL("https://pinned.test/"), StartupTab::Type::kPinned)};
++  }
++};
++
++}  // namespace
++
++TEST_F(StartupBrowserCreatorImplTest, AgentChatPinsOnceAndKeepsOtherTabs) {
++  base::CommandLine command_line(base::CommandLine::NO_PROGRAM);
++  SetAgentDirectory(command_line);
++  command_line.AppendSwitchASCII(switches::kAgentChatUrl, kChatUrl);
++  Creator impl(base::FilePath(), command_line, chrome::startup::IsFirstRun::kNo);
++  auto output = impl.DetermineStartupTabs(
++      ChatTabProvider(), chrome::startup::IsProcessStartup::kYes, false, false,
++      false, false);
++  EXPECT_EQ(Creator::LaunchResult::kWithGivenUrls, output.launch_result);
++  ASSERT_EQ(3u, output.tabs.size());
++  EXPECT_EQ(GURL(kChatUrl), output.tabs[0].url);
++  EXPECT_EQ(StartupTab::Type::kPinned, output.tabs[0].type);
++  EXPECT_EQ(GURL("about:blank"), output.tabs[1].url);
++  EXPECT_EQ(StartupTab::Type::kNormal, output.tabs[1].type);
++  EXPECT_EQ(GURL("https://pinned.test/"), output.tabs[2].url);
++  EXPECT_EQ(StartupTab::Type::kPinned, output.tabs[2].type);
++}
++
++TEST_F(StartupBrowserCreatorImplTest, AgentChatOnlyAtRegularStartup) {
++  using Startup = chrome::startup::IsProcessStartup;
++  base::CommandLine command_line(base::CommandLine::NO_PROGRAM);
++  command_line.AppendSwitchASCII(switches::kAgentChatUrl, kChatUrl);
++  EXPECT_FALSE(StartupTab::GetAgentChatURL(command_line).is_valid());
++  SetAgentDirectory(command_line);
++  Creator impl(base::FilePath(), command_line, chrome::startup::IsFirstRun::kNo);
++  auto launches_chat = [&](Startup startup, bool incognito, bool crash) {
++    auto output = impl.DetermineStartupTabs(
++        FakeStartupTabProvider(kNewTabPageTabs), startup, incognito, crash,
++        false, false);
++    return output.tabs.size() == 1 && output.tabs[0].url == GURL(kChatUrl) &&
++           output.tabs[0].type == StartupTab::Type::kPinned;
++  };
++  EXPECT_TRUE(launches_chat(Startup::kYes, false, false));
++  EXPECT_FALSE(launches_chat(Startup::kNo, false, false));
++  EXPECT_FALSE(launches_chat(Startup::kYes, true, false));
++  EXPECT_FALSE(launches_chat(Startup::kYes, false, true));
++}
++
++TEST_F(StartupBrowserCreatorImplTest, AgentChatRestrictsEndpoint) {
++  for (const char* value : {"https://example.test:51312/chat",
++                            "http://localhost:51312/chat",
++                            "http://127.0.0.1/chat",
++                            "http://127.0.0.1:22/chat",
++                            "http://127.0.0.1:65536/chat",
++                            "http://127.0.0.1:51312/elsewhere",
++                            "http://127.0.0.1:51312/chat?x=1",
++                            "http://127.0.0.1:51312/chat#x",
++                            "http://user@127.0.0.1:51312/chat",
++                            "file:///chat"}) {
++    base::CommandLine command_line(base::CommandLine::NO_PROGRAM);
++    SetAgentDirectory(command_line);
++    command_line.AppendSwitchASCII(switches::kAgentChatUrl, value);
++    EXPECT_FALSE(StartupTab::GetAgentChatURL(command_line).is_valid()) << value;
++  }
++}
++
+ // "Standard" case: Tabs specified in onboarding, reset trigger, pinned tabs, or
+ // preferences shouldn't interfere with each other. Nothing specified on the
+ // command line. Reset trigger always appears first.
+diff --git a/chrome/browser/ui/startup/startup_tab.cc b/chrome/browser/ui/startup/startup_tab.cc
+index fc20de99e13f3817d6906c67a8e93c08663c63ad..3bcb686433e200e0cfbd11c95c887b968fdbe582 100644
+--- a/chrome/browser/ui/startup/startup_tab.cc
++++ b/chrome/browser/ui/startup/startup_tab.cc
+@@ -4,11 +4,34 @@
+ 
+ #include "chrome/browser/ui/startup/startup_tab.h"
+ 
++#include <string>
+ #include <utility>
+ 
++#include "base/command_line.h"
++#include "base/files/file_path.h"
++#include "chrome/common/chrome_switches.h"
++
+ StartupTab::StartupTab(GURL url, Type type) : url(std::move(url)), type(type) {}
+ 
+ StartupTab::StartupTab(GURL url, bool is_untrusted_launch)
+     : url(std::move(url)), is_untrusted_launch(is_untrusted_launch) {}
+ 
+ StartupTab::~StartupTab() = default;
++
++// static
++GURL StartupTab::GetAgentChatURL(const base::CommandLine& command_line) {
++  if (!command_line.HasSwitch(switches::kAgentChatUrl) ||
++      !command_line.GetSwitchValuePath(switches::kUserDataDir).IsAbsolute()) {
++    return GURL();
++  }
++  const std::string raw =
++      command_line.GetSwitchValueUTF8(switches::kAgentChatUrl);
++  const GURL url(raw);
++  if (!url.is_valid() || url.spec() != raw || !url.SchemeIs("http") ||
++      url.host() != "127.0.0.1" || url.IntPort() < 1024 ||
++      url.path() != "/chat" || url.has_username() || url.has_password() ||
++      url.has_query() || url.has_ref()) {
++    return GURL();
++  }
++  return url;
++}
+diff --git a/chrome/browser/ui/startup/startup_tab.h b/chrome/browser/ui/startup/startup_tab.h
+index 78978614b142f42f01f5c7e421ca5f73f31fe31c..0aaeb1010fc615055047a9d09e3f7551b8cdd27e 100644
+--- a/chrome/browser/ui/startup/startup_tab.h
++++ b/chrome/browser/ui/startup/startup_tab.h
+@@ -9,6 +9,10 @@
+ 
+ #include "url/gurl.h"
+ 
++namespace base {
++class CommandLine;
++}
++
+ // Represents tab data at startup.
+ struct StartupTab {
+   enum class Type {
+@@ -23,6 +27,10 @@ struct StartupTab {
+   StartupTab(GURL url, bool is_untrusted_launch);
+   ~StartupTab();
+ 
++  // Returns an empty URL unless a dedicated user-data directory and a
++  // canonical HTTP loopback chat URL were supplied by the launcher.
++  static GURL GetAgentChatURL(const base::CommandLine& command_line);
++
+   // The url to load.
+   GURL url;
+ 
+diff --git a/chrome/browser/ui/tabs/pinned_tab_codec.cc b/chrome/browser/ui/tabs/pinned_tab_codec.cc
+index cc444160cbba45a26dd68a86e2617b8ebd9da0a1..50543c97b4fa1d4b958cc31d3705ce267463573d 100644
+--- a/chrome/browser/ui/tabs/pinned_tab_codec.cc
++++ b/chrome/browser/ui/tabs/pinned_tab_codec.cc
+@@ -8,10 +8,12 @@
+ 
+ #include <utility>
+ 
++#include "base/command_line.h"
+ #include "base/values.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
++#include "chrome/browser/ui/startup/startup_tab.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/common/pref_names.h"
+ #include "components/pref_registry/pref_registry_syncable.h"
+@@ -38,6 +40,10 @@ base::DictValue EncodeTab(const GURL& url) {
+ // Encodes all the pinned tabs from `browser` into `serialized_tabs`.
+ void EncodePinnedTabs(BrowserWindowInterface* browser,
+                       base::ListValue& serialized_tabs) {
++  // The local service may use another port next time. Let the launcher
++  // recreate the chat instead of saving a stale loopback pin.
++  const GURL agent_chat =
++      StartupTab::GetAgentChatURL(*base::CommandLine::ForCurrentProcess());
+   const TabStripModel* const tab_model = browser->GetTabStripModel();
+   for (const tabs::TabInterface* tab : *tab_model) {
+     if (!tab->IsPinned()) {
+@@ -47,7 +53,7 @@ void EncodePinnedTabs(BrowserWindowInterface* browser,
+     content::WebContents* web_contents = tab->GetContents();
+     NavigationEntry* entry =
+         web_contents->GetController().GetLastCommittedEntry();
+-    if (entry) {
++    if (entry && (!agent_chat.is_valid() || entry->GetURL() != agent_chat)) {
+       serialized_tabs.Append(EncodeTab(entry->GetURL()));
+     }
+   }
+@@ -100,8 +106,12 @@ void PinnedTabCodec::WritePinnedTabs(Profile* profile,
+   ScopedListPrefUpdate update(prefs, prefs::kPinnedTabs);
+   base::ListValue& values = update.Get();
+   values.clear();
++  const GURL agent_chat =
++      StartupTab::GetAgentChatURL(*base::CommandLine::ForCurrentProcess());
+   for (const auto& tab : tabs) {
+-    values.Append(EncodeTab(tab.url));
++    if (!agent_chat.is_valid() || tab.url != agent_chat) {
++      values.Append(EncodeTab(tab.url));
++    }
+   }
+ }
+ 
+diff --git a/chrome/common/chrome_switches.h b/chrome/common/chrome_switches.h
+index 016504b4296051901b8c5ba4c91cab51ce673e22..833456433df991178fec00efc18fd28f6257a9cc 100644
+--- a/chrome/common/chrome_switches.h
++++ b/chrome/common/chrome_switches.h
+@@ -47,6 +47,10 @@ namespace switches {
+ // letter code from ISO-639.
+ inline constexpr char kAcceptLang[] = "accept-lang";
+ 
++// Opens the dedicated instance's loopback chat in a pinned tab at startup.
++// This is a navigation target, not a credential or a privileged origin.
++inline constexpr char kAgentChatUrl[] = "agent-chat-url";
++
+ #if BUILDFLAG(IS_MAC)
+ // Only if we're running in an unsigned build, passing this flag will allow
+ // app shims whose code signature does not match what chrome is expecting to

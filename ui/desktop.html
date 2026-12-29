@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-src 'none'"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Agent Browser</title>
+    <link rel="stylesheet" href="desktop.css" />
+    <script defer src="forms.js"></script>
+    <script defer src="desktop.js"></script>
+  </head>
+  <body>
+    <aside>
+      <div class="railTop"><button id="collapse" title="Скрыть панель (⌘⇧S)" data-icon="panel"></button></div>
+      <div class="brand"><img src="swift.svg" alt="" /> Agent Browser</div>
+      <div class="railScroll">
+        <div class="groupName">Инстансы</div>
+        <nav id="instances" aria-label="Инстансы"></nav>
+        <button id="create" class="railAction"><i data-icon="plus"></i>Новый инстанс</button>
+        <div class="groupName">
+          Агенты<button id="addThread" title="Добавить агента" data-icon="plus"></button>
+        </div>
+        <nav id="threads" aria-label="Агенты"></nav>
+      </div>
+      <div class="railBottom">
+        <button id="accounts" class="railAction"><i data-icon="profiles"></i>Профили сайтов</button>
+        <button id="connect" class="railAction"><i data-icon="plug"></i>Провайдеры</button>
+        <button id="access" class="railAction"><i data-icon="key"></i>Доступ и ключи</button>
+      </div>
+    </aside>
+    <main>
+      <header>
+        <div id="tabstrip">
+          <button id="expand" title="Показать панель (⌘⇧S)" data-icon="panel"></button>
+          <button id="pinned" class="tab" title="Закреплённый чат (⌘⇧A)">
+            <img src="swift.svg" alt="" />Чат агента<i data-icon="pin"></i>
+          </button>
+          <div id="tabs" aria-label="Вкладки"></div>
+          <button id="new" data-icon="plus" title="Новая вкладка (⌘T)"></button>
+          <div class="drag"></div>
+          <button id="theme" data-icon="moon" title="Сменить тему"></button>
+        </div>
+        <div class="toolbar">
+          <button id="back" data-icon="back" title="Назад (⌘[)"></button>
+          <button id="forward" data-icon="forward" title="Вперёд (⌘])"></button>
+          <button id="reload" data-icon="reload" title="Обновить (⌘R)"></button>
+          <form id="url">
+            <i id="scheme" data-icon="search"></i>
+            <input
+              id="address"
+              type="text"
+              spellcheck="false"
+              maxlength="4096"
+              autocomplete="off"
+              placeholder="Поиск или адрес сайта"
+              aria-label="Адресная строка"
+            />
+            <kbd>⌘ L</kbd>
+          </form>
+          <button id="control" disabled><i data-icon="handoff"></i><span>Передать агенту</span></button>
+        </div>
+        <form id="find" hidden>
+          <input aria-label="Найти на странице" placeholder="Найти на странице" autocomplete="off" />
+          <span id="matches"></span>
+          <button type="button" id="prev" title="Предыдущее совпадение" data-icon="up"></button>
+          <button type="submit" title="Следующее совпадение" data-icon="down"></button>
+          <button type="button" id="endFind" title="Закрыть поиск" data-icon="x"></button>
+        </form>
+      </header>
+      <div id="notice" role="status" hidden></div>
+      <section id="conversation" class="empty">
+        <div id="intro">
+          <div class="flight"><img src="swift.svg" alt="" /></div>
+          <h1>Чем займёмся?</h1>
+        </div>
+        <div id="chat" aria-live="polite"></div>
+        <div class="compose">
+          <form id="send">
+            <textarea
+              rows="2"
+              placeholder="Напишите агенту или опишите задачу…"
+              maxlength="31999"
+              aria-label="Сообщение"
+              required
+            ></textarea>
+            <div class="composerTools">
+              <label id="model"
+                ><i data-icon="model"></i
+                ><select id="provider" aria-label="Провайдер чата"></select
+                ><i data-icon="down"></i
+              ></label>
+              <button type="button" id="browse" aria-pressed="false">
+                <i data-icon="globe"></i><span>Работа с сайтами</span>
+              </button>
+              <div class="grow"></div>
+              <button id="submit" title="Отправить" data-icon="send" disabled></button>
+            </div>
+          </form>
+          <div class="suggestions">
+            <button data-prompt="Найди в интернете "><i data-icon="search"></i>Найти в сети</button>
+            <button data-prompt="Сравни открытые вкладки по ">
+              <i data-icon="compare"></i>Сравнить вкладки
+            </button>
+            <button data-prompt="Составь пошаговый план "><i data-icon="list"></i>Составить план</button>
+          </div>
+          <div class="under"><span id="hint"></span><button id="clear" hidden>Очистить чат</button></div>
+        </div>
+      </section>
+      <section id="start" hidden>
+        <div class="flight"><img src="swift.svg" alt="" /></div>
+        <h1>Новая вкладка</h1>
+        <form id="searchBox">
+          <i data-icon="search"></i>
+          <input
+            id="search"
+            aria-label="Поиск или адрес сайта"
+            placeholder="Искать в DuckDuckGo или ввести адрес"
+            autocomplete="off"
+            maxlength="4096"
+          />
+          <button title="Перейти" data-icon="forward"></button>
+        </form>
+        <button class="shortcut" id="toChat">
+          <i data-icon="bubble"></i>Вернуться к чату <kbd>⌘ ⇧ A</kbd>
+        </button>
+      </section>
+      <section id="failed" hidden>
+        <i data-icon="globe"></i>
+        <h1>Страница не открылась</h1>
+        <p></p>
+        <button id="retry" class="strong">Попробовать снова</button>
+      </section>
+    </main>
+    <dialog id="modal">
+      <div class="dialogTitle">
+        <h2></h2>
+        <button id="close" title="Закрыть" data-icon="x"></button>
+      </div>
+      <div id="body"></div>
+      <div id="failure" role="alert"></div>
+    </dialog>
+  </body>
+</html>

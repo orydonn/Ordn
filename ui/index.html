@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Агенты</title>
+    <link rel="icon" href="/icon.svg" />
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/forms.js"></script>
+    <script defer src="/chat.js"></script>
+  </head>
+  <body>
+    <aside>
+      <div class="brand"><img src="/icon.svg" width="23" alt="" /> Agent Browser</div>
+      <button id="create">＋ Новый инстанс</button>
+      <nav id="list" aria-label="Инстансы"></nav>
+      <button id="panel" hidden>Показать панель поверх вкладок</button>
+      <button id="accounts">Профили сайтов</button>
+      <button id="connect">Провайдеры чата</button>
+    </aside>
+    <main>
+      <header>
+        <div class="heading"><b id="workspace">Подключение…</b><span id="status"></span></div>
+        <button id="access">Доступ и ключи</button>
+        <button id="control" disabled>Управление</button>
+      </header>
+      <section id="chat" aria-live="polite"></section>
+      <div class="bottom">
+        <div id="notice" role="status"></div>
+        <form id="send">
+          <textarea
+            rows="3"
+            maxlength="31999"
+            placeholder="Напишите сообщение…"
+            required
+            aria-label="Сообщение"
+          ></textarea>
+          <footer>
+            <select id="provider" aria-label="Модель"></select>
+            <label id="mode"><input type="checkbox" id="browse" /> Работать с сайтами</label>
+            <button id="submit" class="strong" disabled>Отправить</button>
+          </footer>
+        </form>
+        <div class="hints"><span id="hint"></span><button id="clear">Очистить чат</button></div>
+      </div>
+    </main>
+    <dialog id="modal">
+      <div class="dialogTitle">
+        <h2></h2>
+        <button id="close" aria-label="Закрыть">×</button>
+      </div>
+      <div id="body"></div>
+      <div id="failure" role="alert"></div>
+    </dialog>
+  </body>
+</html>
