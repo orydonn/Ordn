@@ -77,6 +77,7 @@ function notice(text) {
   clearTimeout(toastTimer)
   $('#notice').hidden = false
   $('#notice').textContent = text
+  $('#notice').title = text
   toastTimer = setTimeout(() => {
     $('#notice').hidden = true
   }, 4600)
@@ -314,7 +315,6 @@ function toolbar(t, switched) {
   setIfChanged(bar.failed, 'hidden', !t?.error)
   if (t?.error) setIfChanged(bar.error, 'textContent', t.error)
   if (switched) {
-    $('#notice').hidden = true
     $('#search').value = ''
     $('#find input').value = ''
     $('#matches').textContent = ''
@@ -483,8 +483,10 @@ async function render() {
   const switched = state?.id !== next.id || state?.selected !== next.selected
   const switchedThread = thread !== next.thread.id
   if (switchedThread) saveDraft()
+  const previousControl = current?.enabled
   state = next
   current = state.instances.find((i) => i.id === state.id)
+  if (switched || previousControl !== current.enabled) $('#notice').hidden = true
   thread = state.thread.id
   scheduleExpiry(current.external)
   renderSidebar()
@@ -520,6 +522,9 @@ async function go(value) {
 $('#url').onsubmit = wrap(() => go(address.value))
 $('#searchBox').onsubmit = wrap(() => go($('#search').value))
 address.onfocus = () => address.select()
+address.oninput = () => {
+  $('#notice').hidden = true
+}
 address.onkeydown = (e) => {
   if (e.key === 'Escape') {
     address.value = tab()?.url || ''

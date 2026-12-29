@@ -19,19 +19,19 @@ export function label(value) {
 }
 export function webURL(value) {
   const u = new URL(value)
+  ensure(['http:', 'https:'].includes(u.protocol) && !u.username && !u.password, 'Этот адрес недоступен')
+  return u
+}
+// Restrictions on automated access also apply to grants, including saved ones.
+export function agentURL(value) {
+  const u = webURL(value)
   const host = u.hostname.toLowerCase().replace(/\.+$/, '')
-  ensure(
-    ['http:', 'https:'].includes(u.protocol) &&
-      !u.username &&
-      !u.password &&
-      !/work-?zilla/i.test(domainToUnicode(host)),
-    'Этот адрес недоступен',
-  )
+  ensure(!/work-?zilla/i.test(domainToUnicode(host)), 'Этот сайт недоступен агентам')
   return u
 }
 export function site(value) {
   ensure(typeof value === 'string' && value.trim().length > 0 && value.length < 500, 'Укажите сайт')
-  const u = webURL(value.includes('://') ? value.trim() : 'https://' + value.trim())
+  const u = agentURL(value.includes('://') ? value.trim() : 'https://' + value.trim())
   const host = u.hostname
   ensure(
     u.protocol === 'https:' &&

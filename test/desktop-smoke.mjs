@@ -23,16 +23,15 @@ export async function checkDesktop({ win, controller }) {
     writeFileSync(join(process.env.AB_CAPTURE, name + '.png'), (await ui.capturePage()).toPNG())
   }
   const mock = (ctx) =>
-    ctx.partition.protocol.handle(
-      'https',
-      ({ url }) =>
-        new Response(
-          '<!doctype html><meta charset="utf-8"><title>Пример</title><h1>Проверка</h1><input aria-label="Город"><button>Далее</button><a href="/second">Другой адрес</a><p>' +
-            new URL(url).pathname +
-            '</p>',
-          { headers: { 'Content-Type': 'text/html' } },
-        ),
-    )
+    ctx.partition.protocol.handle('https', ({ url }) => {
+      if (url === 'https://outside.invalid/redirect') return Response.redirect('https://result.invalid/page')
+      return new Response(
+        '<!doctype html><meta charset="utf-8"><title>Пример</title><h1>Проверка</h1><input aria-label="Город"><button>Далее</button><a href="/second">Другой адрес</a><p>' +
+          new URL(url).pathname +
+          '</p>',
+        { headers: { 'Content-Type': 'text/html' } },
+      )
+    })
   const enter = (value) =>
     js(
       "document.querySelector('#address').value=" +
@@ -93,8 +92,37 @@ export async function checkDesktop({ win, controller }) {
   await click('dialog .strong')
   await wait(() => personal.enabled && !windows.overlay, 'user granted the checked origin')
   assert.deepEqual(personal.instance.sites, ['https://demo.invalid'])
+  const followLink = () =>
+    guest.executeJavaScript(`document.querySelector('a').href = 'https://outside.invalid/redirect';
+      document.querySelector('a').click()`, true)
+  await followLink()
+  await until(
+    "!document.querySelector('#notice').hidden && document.querySelector('#notice').textContent.includes('Забрать управление')",
+  )
+  assert.equal(guest.getURL(), 'https://demo.invalid/second')
+  const size = win.getSize()
+  win.setSize(860, 560)
+  await until('innerWidth === 860')
+  assert.ok(
+    await js(`(() => {
+      const notice = document.querySelector('#notice')
+      const rect = notice.getBoundingClientRect()
+      return rect.width > 0 && rect.left >= document.querySelector('#url').getBoundingClientRect().right &&
+        rect.right <= document.querySelector('#control').getBoundingClientRect().left &&
+        notice.scrollHeight <= notice.clientHeight
+    })()`),
+    'navigation notice fits between the address bar and control button at minimum width',
+  )
+  win.setSize(...size)
   await click('#control')
   await wait(() => !personal.enabled, 'stop control')
+  await until("document.querySelector('#notice').hidden")
+  await followLink()
+  await wait(() => guest.getURL() === 'https://result.invalid/page', 'manual link and cross-site redirect')
+  await until("document.querySelector('#address').value === 'https://result.invalid/page'")
+  assert.deepEqual(personal.instance.sites, ['https://demo.invalid'])
+  await click('#back')
+  await wait(() => guest.getURL() === 'https://demo.invalid/second', 'back after redirect')
   await click('#create')
   await wait(() => windows.overlay && !windows.activeView, 'hide for modal')
   await capture('create')

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { addressURL, shortcut } from '../src/omnibox.mjs'
+import { site, agentURL } from '../src/state.mjs'
 
 test('normalizes web addresses, paths, ports and international domains', () => {
   for (const [input, expected] of [
@@ -50,8 +51,17 @@ test('rejects invalid input and unsafe or malformed addresses without a search f
     'https://bad host/', 'https://a\\b.org/', 'https://[::1', 'x..org', '-x.org',
     'example.org:', 'example.org:bad', 'localhost:65536', '127.0.0.999:80', 'пример.рф:bad',
     '127.0.0.1: 8080', 'пример.рф: 8443', 'localhost :3000', 'example.org%2e.invalid',
-    'https://sub.work-zilla.invalid/', 'workzilla.invalid:8080/path',
   ]) assert.throws(() => addressURL(input))
+})
+
+test('a human can type a web address that agents can never be granted', () => {
+  // String parsing only. No browser, DNS or network access.
+  for (const input of ['https://sub.work-zilla.invalid/', 'workzilla.invalid:8080/path']) {
+    const url = addressURL(input)
+    assert.equal(url, input.startsWith('https:') ? input : 'https://' + input)
+    assert.throws(() => agentURL(url))
+    assert.throws(() => site(new URL(url).hostname))
+  }
 })
 
 test('rejects pasted instance and API keys in text, URLs and encoded inputs without echoing them', () => {

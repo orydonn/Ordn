@@ -86,6 +86,19 @@ async function verify() {
   const s = windows.active
   assert.equal(s.contexts.size, 0)
   const ctx = windows.context(s)
+  // Policy checks only, without loading a page. Even a stale grant must not
+  // expose a manual-only site to the agent or allow its subresources.
+  const manualOnly = 'https://work-zilla.invalid'
+  assert.equal(windows.permitted(ctx, manualOnly), true)
+  assert.equal(windows.permitted(ctx, manualOnly, false), true)
+  assert.equal(windows.permitted(ctx, 'file:///tmp/test'), false)
+  i.sites.push(manualOnly)
+  s.enabled = true
+  assert.equal(windows.permitted(ctx, manualOnly), false)
+  assert.equal(windows.permitted(ctx, manualOnly, false), false)
+  assert.equal(windows.scope(i, new AbortController().signal, 'owner').allowURL(manualOnly), false)
+  s.enabled = false
+  i.sites.pop()
   let failed = false
   ctx.partition.protocol.handle('https', ({ url }) => {
     if (!failed && url === origin + '/retry') {

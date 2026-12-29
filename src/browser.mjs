@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { webURL, ensure } from './state.mjs'
+import { webURL, agentURL, ensure } from './state.mjs'
 
 // Electron shares Windows.scope but ships without Playwright. Keep chromiumPath() synchronous.
 const require = createRequire(import.meta.url)
@@ -152,7 +152,7 @@ export class Windows {
     await ctx.route('**/*', async (route) => {
       try {
         const req = route.request()
-        const u = webURL(req.url())
+        const u = session?.enabled ? agentURL(req.url()) : webURL(req.url())
         if (u.origin === new URL(this.chatURL).origin) {
           // A separate protect rule below pins the privileged document to /chat.
           if (!account && session && assets.has(u.pathname)) return route.continue()
@@ -354,7 +354,8 @@ export class Windows {
   async newWebTab(i, value) {
     const s = this.sessions.get(i.id)
     ensure(s?.chat && !s.closing, 'Инстанс остановлен')
-    const url = value ? webURL(value) : null
+    const parse = s.enabled ? agentURL : webURL
+    const url = value ? parse(value) : null
     const allowed = () => !url || !s.enabled || i.sites.includes(url.origin)
     ensure(allowed(), 'Сначала заберите управление')
     const page = await s.contexts.get('').newPage()
@@ -396,7 +397,7 @@ export class Windows {
       !page.isClosed() && !this.userFocused.has(page) && s.tabs?.get(s.selected)?.page !== page
     const allowURL = (value) => {
       try {
-        const u = webURL(value)
+        const u = agentURL(value)
         return !!(active() && (i.sites.includes(u.origin) || accountFor(u)))
       } catch {
         return false

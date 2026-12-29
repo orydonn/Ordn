@@ -3,9 +3,16 @@ import { randomUUID } from 'node:crypto'
 import { Windows } from './browser.mjs'
 import { ElectronPage } from './electron-page.mjs'
 import { addressURL, shortcut } from './omnibox.mjs'
-import { webURL, site, ensure } from './state.mjs'
+import { webURL, agentURL, site, ensure } from './state.mjs'
 
 const autoFillFields = new Set(['input-password', 'input-email', 'input-text', 'input-telephone'])
+
+// Login views never belong to the agent, even in an agent-controlled instance.
+const underAgentControl = (ctx) => ctx.s.enabled && !ctx.login
+const navigationDenied = (ctx) =>
+  underAgentControl(ctx)
+    ? 'Сайт не разрешён агенту. Нажмите «Забрать управление».'
+    : 'Нужна ссылка HTTP или HTTPS без логина и пароля.'
 
 const guestPreferences = {
   sandbox: true,
@@ -178,8 +185,9 @@ export class DesktopWindows extends Windows {
   permitted(ctx, raw, navigation = true) {
     if (this.policies.get(ctx.key) !== ctx || ctx.s.closing) return false
     try {
-      const url = webURL(raw)
-      if (!navigation || ctx.login || !ctx.s.enabled) return true
+      const controlled = underAgentControl(ctx)
+      const url = controlled ? agentURL(raw) : webURL(raw)
+      if (!controlled || !navigation) return true
       return ctx.account ? ctx.account.origin === url.origin : ctx.s.instance.sites.includes(url.origin)
     } catch {
       return false
@@ -265,8 +273,7 @@ export class DesktopWindows extends Windows {
     const navigate = (e) => {
       if (this.permitted(ctx, e.url)) return
       e.preventDefault()
-      if (e.isMainFrame && live() && tab === this.selected)
-        this.send('notice', 'Переход запрещён. Проверьте доступ к сайтам.')
+      if (e.isMainFrame && live() && tab === this.selected) this.send('notice', navigationDenied(ctx))
     }
     wc.on('will-frame-navigate', navigate)
     wc.on('will-redirect', navigate)
@@ -307,8 +314,7 @@ export class DesktopWindows extends Windows {
     wc.on('did-fail-load', (_e, code, _message, _url, isMainFrame) => {
       if (!live() || !isMainFrame || code === -3) return
       if (_url && this.permitted(ctx, _url, false)) tab.address = _url
-      tab.error =
-        code === -20 ? 'Переход запрещён правилами доступа.' : 'Проверьте адрес и подключение к интернету.'
+      tab.error = code === -20 ? navigationDenied(ctx) : 'Проверьте адрес и подключение к интернету.'
       changed()
     })
     wc.on('render-process-gone', () => {
@@ -354,7 +360,7 @@ export class DesktopWindows extends Windows {
       // AppKit adds AutoFill for the supplied frame. Dedicated login tabs are always user-only.
       if (
         process.platform === 'darwin' &&
-        (!s.enabled || ctx.login) &&
+        !underAgentControl(ctx) &&
         params.isEditable &&
         autoFillFields.has(params.formControlType) &&
         tab.committed.startsWith('https://') &&
@@ -402,7 +408,7 @@ export class DesktopWindows extends Windows {
     this.update(current)
   }
   openIn(ctx, url, activate) {
-    ensure(this.permitted(ctx, url), 'Сайт не разрешён. Сначала заберите управление.')
+    ensure(this.permitted(ctx, url), navigationDenied(ctx))
     const tab = this.makeTab(ctx.s, activate, ctx)
     try {
       this.load(tab, url)
@@ -414,7 +420,7 @@ export class DesktopWindows extends Windows {
   }
   load(tab, url) {
     tab.ctx ??= this.context(tab.s)
-    ensure(this.permitted(tab.ctx, url), 'Сайт не разрешён. Сначала заберите управление.')
+    ensure(this.permitted(tab.ctx, url), navigationDenied(tab.ctx))
     const wc = this.ensurePage(tab).webContents
     tab.snapshot = null
     tab.blank = false
