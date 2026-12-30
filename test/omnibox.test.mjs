@@ -30,10 +30,10 @@ test('defaults only loopback development addresses to HTTP and respects explicit
   ]) assert.equal(addressURL(input), expected)
 })
 
-test('ordinary text becomes a single DuckDuckGo query, preserving special characters', () => {
+test('ordinary text becomes a single Google query, preserving special characters', () => {
   for (const text of ['кофе', 'погода в Москве', 'node.js tutorial', 'C++ & C#? q=20% + 1/2', '2+2']) {
     const url = new URL(addressURL('  ' + text + '  '))
-    assert.equal(url.origin + url.pathname, 'https://duckduckgo.com/')
+    assert.equal(url.origin + url.pathname, 'https://www.google.com/search')
     assert.deepEqual([...url.searchParams], [['q', text]])
     assert.equal(url.hash, '')
   }

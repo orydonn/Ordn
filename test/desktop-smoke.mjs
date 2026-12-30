@@ -53,6 +53,20 @@ export async function checkDesktop({ win, controller }) {
   await click('#close')
   await wait(() => !windows.overlay, 'protected dialog closed')
   mock(windows.context(locked))
+  const waitForSearch = (query) => {
+    const expected = 'https://www.google.com/search?' + new URLSearchParams({ q: query })
+    return wait(() => {
+      const page = windows.selected?.page
+      return page?.url() === expected && !page.webContents.isLoadingMainFrame()
+    }, 'Google search for ' + query)
+  }
+  assert.match(await js("document.querySelector('#search').placeholder"), /Google/)
+  await js(
+    "document.querySelector('#search').value='кофе + чай'; document.querySelector('#searchBox').requestSubmit()",
+  )
+  await waitForSearch('кофе + чай')
+  await enter('C++ & C#')
+  await waitForSearch('C++ & C#')
   await enter('demo.invalid/private')
   await wait(() => windows.selected?.page?.url() === 'https://demo.invalid/private', 'private tab')
   const privateGuest = windows.selected.page.webContents

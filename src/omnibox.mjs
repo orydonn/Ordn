@@ -24,7 +24,7 @@ export function addressURL(input) {
   const bare = !/\s/.test(name) && /[.。．｡]|%2e|^localhost$|^\[/i.test(name)
   if (!scheme && !bare) {
     ensure(!/^(?:[a-z][a-z\d+.-]*\s*:|https?\/|[/:])/i.test(text), unavailable)
-    const search = webURL('https://duckduckgo.com/')
+    const search = webURL('https://www.google.com/search')
     search.searchParams.set('q', text)
     return search.href
   }
