@@ -1,5 +1,9 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/../../.."
+bundle="$PWD/dist/Agent Browser-darwin-$(/usr/bin/uname -m)/Agent Browser.app"
+if [ -d "$bundle" ] && [ "$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$bundle/Contents/Info.plist")" = "$(/usr/bin/plutil -extract version raw package.json)" ]; then
+  exec /usr/bin/open "$bundle"
+fi
 export PATH="$HOME/.local/node/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 exec node src/launch.mjs "$@"

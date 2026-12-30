@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { writeFileSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { dialog } from 'electron'
 
 export async function checkDesktop({ win, controller }) {
   const ui = win.webContents
@@ -38,9 +39,38 @@ export async function checkDesktop({ win, controller }) {
         JSON.stringify(value) +
         "; document.querySelector('#url').requestSubmit()",
     )
+  const locked = windows.active
+  const privateInstance = locked.instance
+  assert.equal(privateInstance.kind, 'protected')
+  assert.equal(ui.getURL(), 'ordn://shell/desktop.html')
+  await until("document.querySelector('#control span').textContent === 'Только я'")
+  await capture('protected')
+  assert.equal(await js("document.querySelector('#browse').hidden"), true)
+  await click('#control')
+  await until("document.querySelector('dialog').open")
+  await capture('protection')
+  assert.equal(await js("!!document.querySelector('dialog [name=grantDomain]')"), false)
+  await click('#close')
+  await wait(() => !windows.overlay, 'protected dialog closed')
+  mock(windows.context(locked))
+  await enter('demo.invalid/private')
+  await wait(() => windows.selected?.page?.url() === 'https://demo.invalid/private', 'private tab')
+  const privateGuest = windows.selected.page.webContents
+  await privateGuest.executeJavaScript("localStorage.setItem('test','private')")
+  await privateGuest.executeJavaScript("document.cookie='fixture=private; Secure; SameSite=Strict; Path=/'")
+  assert.equal(await privateGuest.executeJavaScript('document.cookie'), 'fixture=private')
+  assert.equal(windows.webTabs(privateInstance)[0].grant, undefined)
+  assert.throws(() => controller.store.issue(privateInstance, 'key'))
+  for (const op of ['control', 'site', 'key', 'login', 'accountTab'])
+    await assert.rejects(controller.call(privateInstance, { op, enabled: true }), /Только я/)
+  await assert.rejects(
+    controller.action(privateInstance, 'user', new AbortController().signal, 'list_tabs', {}),
+  )
+  assert.equal(locked.enabled, false)
+  await controller.start('personal')
   const personal = windows.active
   mock(windows.context(personal))
-  await until("!!document.querySelector('.instance.active')")
+  await until("document.querySelector('.instance.active b')?.textContent === 'Личное'")
   await capture('chat')
   await js("document.querySelector('textarea').value='Первый черновик'")
   await click('#tabs .pick')
@@ -58,6 +88,8 @@ export async function checkDesktop({ win, controller }) {
     await guest.executeJavaScript('[typeof window.desktop,typeof window.require,typeof window.process]'),
     ['undefined', 'undefined', 'undefined'],
   )
+  assert.equal(await guest.executeJavaScript("localStorage.getItem('test')"), null)
+  assert.equal(await guest.executeJavaScript('document.cookie'), '')
   await guest.executeJavaScript("localStorage.setItem('test','personal')")
   assert.equal(windows.activeView, windows.selected.page.view)
   const bounds = windows.activeView.getBounds()
@@ -92,9 +124,13 @@ export async function checkDesktop({ win, controller }) {
   await click('dialog .strong')
   await wait(() => personal.enabled && !windows.overlay, 'user granted the checked origin')
   assert.deepEqual(personal.instance.sites, ['https://demo.invalid'])
+  assert.equal(personal.confirmActions, true)
   const followLink = () =>
-    guest.executeJavaScript(`document.querySelector('a').href = 'https://outside.invalid/redirect';
-      document.querySelector('a').click()`, true)
+    guest.executeJavaScript(
+      `document.querySelector('a').href = 'https://outside.invalid/redirect';
+      document.querySelector('a').click()`,
+      true,
+    )
   await followLink()
   await until(
     "!document.querySelector('#notice').hidden && document.querySelector('#notice').textContent.includes('Забрать управление')",
@@ -116,6 +152,13 @@ export async function checkDesktop({ win, controller }) {
   win.setSize(...size)
   await click('#control')
   await wait(() => !personal.enabled, 'stop control')
+  await controller.call(personal.instance, { op: 'control', enabled: true, confirmActions: false })
+  assert.equal(
+    windows.scope(personal.instance, new AbortController().signal, 'other').approveAction,
+    undefined,
+  )
+  await controller.call(personal.instance, { op: 'control', enabled: false })
+  assert.equal(personal.confirmActions, true)
   await until("document.querySelector('#notice').hidden")
   await followLink()
   await wait(() => guest.getURL() === 'https://result.invalid/page', 'manual link and cross-site redirect')
@@ -153,7 +196,27 @@ export async function checkDesktop({ win, controller }) {
   const snap = await external('snapshot', { tab })
   assert.match(snap.text, /Проверка/)
   assert.equal((await external('list_tabs')).tabs[0].owned, true)
-  await external('fill', { tab, ref: snap.controls[0].ref, value: 'Казань' })
+  const ask = dialog.showMessageBox
+  let confirmations = 0
+  try {
+    dialog.showMessageBox = async (parent, options) => {
+      assert.equal(parent, win)
+      assert.equal(options.defaultId, options.cancelId)
+      assert.ok(options.signal)
+      assert.match(options.detail, /https:\/\/demo\.invalid/)
+      assert.doesNotMatch(options.detail, /Казань|\/start/)
+      return { response: confirmations++ === 0 ? 0 : 1 }
+    }
+    await assert.rejects(
+      external('fill', { tab, ref: snap.controls[0].ref, value: 'Казань' }),
+      /not approved/,
+    )
+    const retry = await external('snapshot', { tab })
+    await external('fill', { tab, ref: retry.controls[0].ref, value: 'Казань' })
+    assert.equal(confirmations, 2)
+  } finally {
+    dialog.showMessageBox = ask
+  }
   // No UI command or tab change drives this activity indication.
   const pending = new AbortController()
   const operation = controller.external(
@@ -171,11 +234,12 @@ export async function checkDesktop({ win, controller }) {
   const other = windows.activeView.webContents
   assert.notEqual(guest, other)
   assert.equal(await other.executeJavaScript("localStorage.getItem('test')"), null)
+  assert.equal(await other.executeJavaScript('document.cookie'), '')
   assert.equal(await other.executeJavaScript("document.querySelector('input').value"), 'Казань')
   await click('#control')
   await wait(() => !windows.active.enabled, 'take over')
   await assert.rejects(external('list_tabs'), /управление/i)
-  await click('.selectInstance')
+  await click('.instance:nth-child(2) .selectInstance')
   await wait(
     () => windows.active === personal && windows.activeView?.webContents === guest,
     'instance switch',
@@ -268,5 +332,8 @@ export async function checkDesktop({ win, controller }) {
   await until("!!document.querySelector('.external')")
   await until("!document.querySelector('.external')")
   assert.throws(() => controller.store.lookup(temporary))
+  await windows.start(privateInstance)
+  assert.equal(await privateGuest.executeJavaScript("localStorage.getItem('test')"), 'private')
+  assert.deepEqual(windows.scope(personal.instance, signal, 'other').pages(), [])
   console.log('Desktop checks passed. Navigation, tabs, isolated agents, handoff, chat and drafts.')
 }

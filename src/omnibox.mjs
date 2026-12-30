@@ -3,14 +3,18 @@ import { ensure, webURL } from './state.mjs'
 const unavailable = 'Этот адрес недоступен'
 const secret = /(?:ab1_|(?<![a-z0-9])(?:sk[-_]|gh[pousr]_|github_pat_|AIza|xox[baprs]-))[\w-]{16,}/i
 
+export function containsAccessKey(text) {
+  const decoded = text.replace(/%([a-f\d]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+  return secret.test(decoded)
+}
+
 export function addressURL(input) {
   ensure(typeof input === 'string' && input.length <= 4096 && input.isWellFormed(), unavailable)
   const text = input.trim()
   ensure(text && !/[\x00-\x1f\x7f\\]/.test(text), unavailable)
 
   // Check pasted keys even inside a query or a percent-encoded URL.
-  const decoded = text.replace(/%([a-f\d]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
-  ensure(!secret.test(decoded), 'Не вводите ключ доступа в адресную строку')
+  ensure(!containsAccessKey(text), 'Не вводите ключ доступа в адресную строку')
 
   const scheme = /^https?:\/\//i.exec(text)
   const authority = text.slice(scheme?.[0].length ?? 0).split(/[/?#]/, 1)[0]

@@ -170,7 +170,7 @@ const updateInstances = keyedList($('#instances'), ({ id }) => {
       node.classList.toggle('active', active)
       node.classList.toggle('online', i.open)
       node.classList.toggle('working', i.busy)
-      symbol(avatar, i.kind === 'personal' ? 'person' : 'robot')
+      symbol(avatar, i.kind === 'protected' ? 'lock' : i.kind === 'personal' ? 'person' : 'robot')
       setIfChanged(button, 'title', i.name)
       setIfChanged(name, 'textContent', i.name)
       setIfChanged(status, 'textContent', i.status === 'У вас' ? 'Управляете вы' : i.status)
@@ -220,7 +220,12 @@ const updateThreads = keyedList($('#threads'), ({ id }) => {
 })
 
 function renderSidebar() {
-  updateInstances(state.instances)
+  const pinned = state.instances.find((i) => i.kind === 'protected')
+  updateInstances(
+    pinned && state.instances[0] !== pinned
+      ? [pinned, ...state.instances.filter((i) => i !== pinned)]
+      : state.instances,
+  )
   updateThreads([...current.threads, ...current.external])
 }
 
@@ -295,6 +300,7 @@ const bar = {
   error: $('#failed p'),
 }
 function toolbar(t, switched) {
+  const personal = current.kind === 'protected'
   document.body.classList.toggle('narrow', state.narrow)
   setIfChanged(bar.back, 'disabled', !t?.back)
   setIfChanged(bar.forward, 'disabled', !t?.forward)
@@ -307,8 +313,15 @@ function toolbar(t, switched) {
   setIfChanged(bar.shortcut, 'hidden', !!t?.url)
   setIfChanged(bar.control, 'disabled', false)
   bar.control.classList.toggle('granted', current.enabled)
-  symbol(bar.hand, current.enabled ? 'hand' : 'handoff')
-  setIfChanged(bar.label, 'textContent', current.enabled ? 'Забрать управление' : 'Передать агенту')
+  symbol(bar.hand, personal ? 'lock' : current.enabled ? 'hand' : 'handoff')
+  setIfChanged(
+    bar.label,
+    'textContent',
+    personal ? 'Только я' : current.enabled ? 'Забрать управление' : 'Передать агенту',
+  )
+  setIfChanged($('#accounts'), 'hidden', personal)
+  setIfChanged($('#access'), 'hidden', personal)
+  setIfChanged($('#protection'), 'hidden', !personal)
   setIfChanged(bar.find, 'hidden', !state.finding)
   setIfChanged(bar.conversation, 'hidden', !!t)
   setIfChanged(bar.start, 'hidden', !t?.blank)
@@ -390,6 +403,9 @@ function renderChat(switchedThread) {
   const busy = !!current.threads.find((i) => i.id === thread)?.busy
   const available = renderProviders(t, switchedThread)
   const canBrowse = current.enabled && !!(state.sites.length || state.accountIds.length)
+  const personal = current.kind === 'protected'
+  setIfChanged($('#browse'), 'hidden', personal)
+  setIfChanged($('.suggestions'), 'hidden', personal)
   if (switchedThread) {
     const draft = drafts.get(thread)
     inputBox.value = draft?.text || ''
@@ -405,6 +421,8 @@ function renderChat(switchedThread) {
   submit.classList.toggle('stop', busy)
   setIfChanged($('#clear'), 'hidden', !t.messages.length || busy)
   setIfChanged($('#intro h1'), 'textContent', current.enabled ? 'Какую задачу поручить?' : 'Чем займёмся?')
+  if (personal)
+    setIfChanged($('#hint'), 'textContent', 'Чат не видит ваши вкладки. Сообщения получает провайдер.')
 
   const latest = busy && state.events.find((e) => e.owner === thread)
   const activity = busy ? (latest?.state === 'в работе' ? latest.tool : 'Готовлю ответ…') : null
@@ -600,7 +618,24 @@ for (const [id, name] of Object.entries({
 }))
   $('#' + id).onclick = wrap(() => action(name))
 $('#reload').onclick = wrap(() => call(tab()?.loading ? 'stopLoad' : 'reload'))
+function protection() {
+  dialog(
+    'Только я',
+    el(
+      'p',
+      'Ваши вкладки и входы на сайты хранятся отдельно. В этом профиле нельзя передать управление агентам или выпустить ключ.',
+    ),
+    el(
+      'p',
+      'В чат можно писать как обычно. Текст переписки получает выбранный провайдер. Не отправляйте пароли и коды входа.',
+    ),
+    el('p', 'Для задач с сайтами откройте другой инстанс. Войдите в нужный аккаунт там отдельно.'),
+    btn('Создать инстанс для работы с агентом', create, 'strong'),
+  )
+}
+$('#protection').onclick = protection
 function handoff(useChat) {
+  if (current.kind === 'protected') return protection()
   const grantable = [
     ...new Set(state.tabs.map((t) => t.grant).filter((url) => url && !state.sites.includes(url))),
   ]
@@ -624,6 +659,11 @@ function handoff(useChat) {
   enable.checked = useChat
   const mode = el('label')
   mode.append(enable, el('span', 'Дать доступ к сайтам этому чату'))
+  const confirm = el('input')
+  confirm.type = 'checkbox'
+  confirm.checked = true
+  const approval = el('label')
+  approval.append(confirm, el('span', 'Спрашивать перед каждым кликом и заполнением поля'))
   const from = current.id
   dialog(
     'Передать управление?',
@@ -639,7 +679,7 @@ function handoff(useChat) {
         const domains = choices.filter((l) => l.firstChild.checked).map((l) => l.firstChild.value)
         if (domain.value.trim()) domains.unshift(domain.value.trim())
         if (!domains.length && !existing.length) throw new Error('Выберите открытый сайт или введите домен.')
-        await call('control', { enabled: true, sites: domains })
+        await call('control', { enabled: true, sites: domains, confirmActions: confirm.checked })
         await refresh()
         if (enable.checked) browse(true)
         modal.close()
@@ -648,6 +688,11 @@ function handoff(useChat) {
       field('Добавить HTTPS-домен', domain),
       el('p', 'Разрешения сохранятся в разделе «Доступ и ключи».'),
       mode,
+      approval,
+      el(
+        'small',
+        'Если снять галочку, агент сможет действовать без подтверждения до возврата управления или перезапуска.',
+      ),
       el('p', 'При работе с сайтами чат может передавать провайдеру текст доступных страниц.'),
     ),
   )

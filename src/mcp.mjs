@@ -1,12 +1,14 @@
 import { createInterface } from 'node:readline'
 import { existsSync } from 'node:fs'
-import { join } from 'node:path'
 import { request } from 'node:http'
 import { tools } from './actions.mjs'
-import { home, socketPath } from './state.mjs'
+import { home, desktopDirectory, socketPath } from './state.mjs'
 
-const desktop = socketPath(join(home, 'desktop'))
-const endpoint = !process.env.AGENT_BROWSER_HOME && existsSync(desktop) ? desktop : socketPath(home)
+const desktop = socketPath(desktopDirectory(true))
+const development = socketPath(desktopDirectory(false))
+const endpoint = process.env.AGENT_BROWSER_HOME
+  ? socketPath(home)
+  : ([desktop, development].find(existsSync) ?? socketPath(home))
 const token = process.env.AGENT_BROWSER_KEY
 delete process.env.AGENT_BROWSER_KEY
 if (!/^ab1_[A-Za-z0-9_-]{43}$/.test(token)) {

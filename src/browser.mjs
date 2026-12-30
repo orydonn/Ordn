@@ -389,7 +389,8 @@ export class Windows {
     const accountFor = (u) => accounts.find((a) => a.origin === u.origin)
     // Taking control ends the previous grant, even if access is immediately restored.
     const grant = s?.owners
-    const currentGrant = () => s?.enabled && s.owners === grant && !s.closing && this.sessions.get(i.id) === s
+    const currentGrant = () =>
+      i.kind !== 'protected' && s?.enabled && s.owners === grant && !s.closing && this.sessions.get(i.id) === s
     const active = () => currentGrant() && !signal.aborted
     // Only rollback of a page created by this command can outlive its signal.
     const created = new WeakSet()

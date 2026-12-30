@@ -33,6 +33,7 @@ async function switchTabs(ids) {
 export async function checkDesktop({ win, controller }) {
   const js = (s) => win.webContents.executeJavaScript(s, true)
   const windows = controller.windows
+  if (windows.active.instance.kind === 'protected') await controller.start('personal')
   const s = windows.active
   const i = s.instance
   for (let n = 0; n < 100 && !(await js("!!document.querySelector('.instance.active')")); n++) await delay(4)

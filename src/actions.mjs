@@ -434,23 +434,46 @@ async function manageTab(scope, entry, name, args, signal) {
   return { tab: id, ...info }
 }
 
+// The caption is page-provided text, not a trusted description of the action.
+function confirmationLabel(name) {
+  const text = (name ?? '').replace(/[\p{Cc}\p{Cf}\p{Cs}\s]+/gu, ' ').trim()
+  if (/https?:\/\//i.test(text)) return ''
+  return Array.from(text).slice(0, 64).join('')
+}
+
 async function interact(scope, entry, name, args, signal = scope.signal) {
   const { page, id: tab } = entry
   const url = page.url()
   const prior = latest.get(page)
-  invalidate(page)
-  if (name === 'click' || name === 'fill') {
-    const target = prior?.get(args.ref)
+  let target
+  function checkTarget() {
     if (
       !target ||
+      latest.get(page) !== prior ||
       target.tab !== tab ||
       target.owner !== scope.owner ||
-      target.url !== url ||
+      target.url !== page.url() ||
+      (name === 'fill' && !target.field) ||
       (target.destination && !allowed(scope, target.destination))
     ) {
       fail('Control unavailable or stale. Take a new snapshot.')
     }
   }
+  if (name === 'click' || name === 'fill') {
+    // Consume every ref now, but retain the map identity as a document guard.
+    // A navigation or replacement snapshot invalidates even a pending approval.
+    args = { ...args }
+    target = prior?.get(args.ref)
+    prior?.clear()
+    checkTarget()
+    if (scope.approveAction !== undefined) {
+      const request = { name, origin: new URL(url).origin, label: confirmationLabel(target.name) }
+      const approved = await bounded(scope, 20000, (signal) => scope.approveAction(request, signal))
+      check(scope, entry)
+      checkTarget()
+      if (approved !== true) fail('Action not approved')
+    }
+  } else invalidate(page)
   const data = await withSession(page, signal, async (session) => {
     check(scope, entry)
     const { frameTree } = await session.send('Page.getFrameTree')
@@ -464,6 +487,10 @@ async function interact(scope, entry, name, args, signal = scope.signal) {
       signal?.throwIfAborted()
       check(scope, entry)
       if (page.url() !== url) fail('Tab changed')
+      if (target) {
+        checkTarget()
+        invalidate(page)
+      }
       const { result, exceptionDetails } = await session.send('Runtime.callFunctionOn', {
         executionContextId,
         functionDeclaration: documentAction.toString(),
@@ -486,7 +513,8 @@ async function interact(scope, entry, name, args, signal = scope.signal) {
     const byRef = new Map()
     data.controls = data.controls.filter((control) => {
       if (control.destination && !allowed(scope, control.destination)) return false
-      byRef.set(control.ref, { tab, owner: scope.owner, url, destination: control.destination })
+      const { name, field, destination } = control
+      byRef.set(control.ref, { tab, owner: scope.owner, url, name, field, destination })
       delete control.destination
       delete control.field
       return true

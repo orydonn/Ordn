@@ -609,6 +609,85 @@ async function tabsForAgents(t) {
   return { first, second, user, entries }
 }
 
+test('one approval covers one control without exposing values or paths', browserOptions, async (t) => {
+  const { first: scope, user } = await tabsForAgents(t)
+  const { page, id: tab } = user
+  const origin = 'https://demo.invalid'
+  await page.goto(origin + '/personal?private#hidden')
+  const ref = async (name) =>
+    (await execute('snapshot', { tab }, scope)).controls.find((c) => c.name === name).ref
+  const requests = []
+  let answer
+  scope.approveAction = async (info, signal) => {
+    assert.ok(!signal.aborted)
+    requests.push(info)
+    return answer
+  }
+  const fill = { tab, ref: await ref('City'), value: 'Berlin' }
+  await assert.rejects(execute('fill', fill, scope), /not approved/)
+  assert.equal(await page.inputValue('#city'), 'sensitive-I')
+  answer = true
+  await assert.rejects(execute('fill', fill, scope), /stale/)
+  await execute('fill', { ...fill, ref: await ref('City') }, scope)
+  assert.equal(await page.inputValue('#city'), 'Berlin')
+  assert.deepEqual(requests, Array(2).fill({ name: 'fill', origin, label: 'City' }))
+  const label = 'Next\u202e\n\t' + 'x'.repeat(90)
+  await page.locator('#search').evaluate((el, name) => el.setAttribute('aria-label', name), label)
+  const click = { tab, ref: await ref(label) }
+  await execute('click', click, scope)
+  await assert.rejects(execute('click', click, scope), /stale/)
+  assert.equal(await page.innerText('#search'), 'Done')
+  assert.equal(requests.length, 3)
+  assert.deepEqual(requests[2], { name: 'click', origin, label: 'Next ' + 'x'.repeat(59) })
+  const linkLabel = origin + '/private?hidden'
+  await page.locator('#search').evaluate((el, name) => el.setAttribute('aria-label', name), linkLabel)
+  answer = 1
+  await assert.rejects(execute('click', { tab, ref: await ref(linkLabel) }, scope), /not approved/)
+  assert.deepEqual(requests[3], { name: 'click', origin, label: '' })
+})
+
+test('approval never outlives the grant, snapshot, control or document', browserOptions, async (t) => {
+  const { first, user } = await tabsForAgents(t)
+  const { page, id: tab } = user
+  for (const change of ['deny', 'abort', 'revoke', 'replay', 'snapshot', 'history', 'replacement']) {
+    const approval = Promise.withResolvers()
+    const opened = Promise.withResolvers()
+    const controller = new AbortController()
+    const scope = {
+      ...first,
+      signal: controller.signal,
+      approveAction: (_info, signal) => {
+        opened.resolve(signal)
+        return approval.promise
+      },
+    }
+    const snap = await execute('snapshot', { tab }, scope)
+    const args = { tab, ref: snap.controls.find((c) => c.name === 'Search').ref }
+    const pending = execute('click', args, scope)
+    const signal = await opened.promise
+    if (change === 'abort') {
+      controller.abort()
+      await assert.rejects(pending, { name: 'AbortError' })
+      assert.ok(signal.aborted)
+    }
+    if (change === 'revoke') scope.allowURL = () => false
+    if (change === 'replay') await assert.rejects(execute('click', args, scope), /stale/)
+    if (change === 'snapshot') await execute('snapshot', { tab }, scope)
+    if (change === 'history') {
+      await page.goto(page.url() + '#changed')
+      await page.goBack()
+    }
+    if (change === 'replacement') {
+      await page.locator('#search').evaluate((button) => {
+        button.outerHTML = button.outerHTML
+      })
+    }
+    approval.resolve(change !== 'deny' && change !== 'replay')
+    if (change !== 'abort') await assert.rejects(pending, /stale|not approved|unavailable/)
+    assert.equal(await page.innerText('#search'), 'Search')
+  }
+})
+
 test('only the creator can navigate, traverse history or close a tab', browserOptions, async (t) => {
   const { first, second, user, entries } = await tabsForAgents(t)
   const { tab } = await execute('open_tab', { url: 'https://demo.invalid/start?q=hidden#part' }, first)

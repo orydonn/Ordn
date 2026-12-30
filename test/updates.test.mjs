@@ -21,6 +21,19 @@ function stub(t, provider) {
   return { app, i, id, send }
 }
 
+test('access keys are blocked before entering chat history or reaching a provider', async (t) => {
+  let calls = 0
+  const { app, i, id, send } = stub(t, async function* () {
+    calls++
+    yield 'unused'
+  })
+  for (const prefix of ['sk-proj-', 'ab1_', 'ghp_', '%73k-']) {
+    await assert.rejects(send('Example ' + prefix + 'A'.repeat(44)), /ключ доступа/)
+  }
+  assert.equal(calls, 0)
+  assert.deepEqual(app.view(i, id).thread.messages, [])
+})
+
 test('thread deltas handle missed versions, switches, clear, failures and a new turn', async (t) => {
   const { app, i, id, send } = stub(t, async function* ({ messages }) {
     if (messages.at(-1).content === 'fail') throw new Error('test failure')

@@ -5,9 +5,24 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { serveUI } from '../src/browser.mjs'
+import { desktopDirectory, home } from '../src/state.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 const sourceOnly = ['--permission', '--allow-fs-read=./src', '--allow-fs-read=./package.json']
+
+test('default production, development and legacy profile paths are distinct', () => {
+  const saved = process.env.AGENT_BROWSER_HOME
+  try {
+    delete process.env.AGENT_BROWSER_HOME
+    assert.equal(desktopDirectory(true), join(home, 'desktop-v2'))
+    assert.equal(desktopDirectory(false), join(home, 'desktop-dev'))
+    process.env.AGENT_BROWSER_HOME = '/explicit/test/profile'
+    assert.equal(desktopDirectory(true), process.env.AGENT_BROWSER_HOME)
+  } finally {
+    if (saved === undefined) delete process.env.AGENT_BROWSER_HOME
+    else process.env.AGENT_BROWSER_HOME = saved
+  }
+})
 
 test('shared startup and scope work without access to node_modules or UI files', () => {
   const check = `

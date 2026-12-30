@@ -2,12 +2,13 @@ import { Store, ensure, site } from './state.mjs'
 import { Windows } from './browser.mjs'
 import { listProviders, streamChat, setTemporaryKey, loginCodex } from './providers.mjs'
 import { tools, execute } from './actions.mjs'
+import { containsAccessKey } from './omnibox.mjs'
 
 const running = (s) => !!(s?.chat && !s.closing)
 const requestLimit = 12
 export class Controller {
-  constructor({ dir, chatURL, headless = false, provider = streamChat, WindowManager = Windows }) {
-    this.store = new Store(dir)
+  constructor({ dir, store, chatURL, headless = false, provider = streamChat, WindowManager = Windows }) {
+    this.store = store ?? new Store(dir)
     this.provider = provider
     this.jobs = new Map()
     this.commands = new Set()
@@ -23,10 +24,11 @@ export class Controller {
       stopped: (i) => this.interrupt(i),
     })
   }
-  async start() {
+  async start(kind = 'personal') {
+    ensure(kind === 'personal' || kind === 'protected')
     const i =
-      this.store.data.instances.find((x) => x.kind === 'personal') ||
-      this.store.create({ name: 'Личное', kind: 'personal' }, false).instance
+      this.store.data.instances.find((x) => x.kind === kind) ||
+      this.store.create({ name: kind === 'protected' ? 'Только я' : 'Личное', kind }, false).instance
     await this.windows.start(i)
     return i
   }
@@ -132,6 +134,13 @@ export class Controller {
   async call(i, msg) {
     const session = this.windows.sessions.get(i.id)
     ensure(msg && running(session), 'Инстанс остановлен')
+    if (i.kind === 'protected') {
+      ensure(
+        !['control', 'site', 'key', 'account', 'accountTab', 'login'].includes(msg.op) &&
+          !(msg.op === 'send' && msg.useBrowser),
+        'В профиле «Только я» агенты не имеют доступа к сайтам',
+      )
+    }
     const t = i.threads.find((t) => t.id === msg.thread)
     switch (msg.op) {
       case 'view':
@@ -201,6 +210,9 @@ export class Controller {
             save = true
           }
         }
+        // Full automation is a one-grant choice. Never persist it across restarts or handoffs.
+        if (!msg.enabled) session.confirmActions = true
+        else if (!session.enabled) session.confirmActions = msg.confirmActions !== false
         session.enabled = !!msg.enabled
         if (!session.enabled) {
           session.tabIds = new WeakMap()
@@ -223,7 +235,7 @@ export class Controller {
           typeof msg.text === 'string' && msg.text.trim() && msg.text.length < 32000,
           'Введите сообщение до 32 тысяч символов',
         )
-        ensure(!/ab1_[a-zA-Z0-9_-]{43}/.test(msg.text), 'Не отправляйте ключ доступа в чат')
+        ensure(!containsAccessKey(msg.text), 'Не отправляйте ключ доступа в чат')
         ensure(
           this.provider !== streamChat || listProviders().some((p) => p.id === msg.provider && p.available),
           'Провайдер не настроен',
@@ -255,7 +267,7 @@ export class Controller {
   async action(i, owner, signal, name, args) {
     const s = this.windows.sessions.get(i.id)
     signal.throwIfAborted()
-    ensure(running(s) && s.enabled, 'Управление у пользователя или окно закрыто')
+    ensure(i.kind !== 'protected' && running(s) && s.enabled, 'Управление у пользователя или окно закрыто')
     ensure(
       tools.some((t) => t.name === name),
       'Неизвестный инструмент',
@@ -345,10 +357,9 @@ export class Controller {
         }
         ensure(typeof parsed?.tool === 'string', 'Не удалось распознать ответ агента')
         const data = await this.action(i, t.id, signal, parsed.tool, parsed.args)
-        messages.push(
-          { role: 'assistant', content: text },
-          { role: 'user', content: JSON.stringify({ untrustedToolData: data }) },
-        )
+        const content = JSON.stringify({ untrustedToolData: data })
+        ensure(!containsAccessKey(content), 'На странице обнаружен ключ доступа. Данные не отправлены в чат.')
+        messages.push({ role: 'assistant', content: text }, { role: 'user', content })
       }
       t.error = 'Достигнут лимит шагов. Проверьте результат перед продолжением.'
     } catch (error) {

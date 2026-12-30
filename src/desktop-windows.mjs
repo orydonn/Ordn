@@ -1,4 +1,4 @@
-import { WebContentsView, session, Menu, clipboard } from 'electron'
+import { WebContentsView, session, Menu, clipboard, dialog } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { Windows } from './browser.mjs'
 import { ElectronPage } from './electron-page.mjs'
@@ -31,7 +31,7 @@ function tabSnapshot(tab) {
   const wc = page?.webContents
   const host = url ? new URL(url).host : ''
   let grant
-  if (committed && !error && !tab.ctx.account) {
+  if (committed && !error && !tab.ctx.account && tab.s.instance.kind !== 'protected') {
     try {
       grant = site(new URL(committed).origin)
     } catch {
@@ -135,6 +135,7 @@ export class DesktopWindows extends Windows {
     if (focus) visible.webContents.focus()
   }
   async start(i) {
+    if (i.kind === 'protected') ensure(!i.accountIds.length && !i.sites.length && !i.keys.length)
     let s = this.sessions.get(i.id)
     if (!s) {
       for (const a of this.accounts(i))
@@ -146,6 +147,7 @@ export class DesktopWindows extends Windows {
       s = {
         instance: i,
         enabled: i.kind === 'agent' && !i.paused,
+        confirmActions: true,
         chat: { id: 'chat' },
         selected: 'chat',
         contexts: new Map(),
@@ -154,7 +156,7 @@ export class DesktopWindows extends Windows {
         owners: new WeakMap(),
       }
       this.sessions.set(i.id, s)
-      if (i.kind === 'personal') this.makeTab(s, false)
+      if (i.kind !== 'agent') this.makeTab(s, i.kind === 'protected')
     }
     ensure(!s.closing)
     this.endFind()
@@ -182,6 +184,39 @@ export class DesktopWindows extends Windows {
   async close() {
     await Promise.all([...this.sessions.values()].map((s) => this.stop(s.instance)))
   }
+  scope(i, signal, owner) {
+    const scope = super.scope(i, signal, owner)
+    const s = this.sessions.get(i.id)
+    if (s?.confirmActions !== false) {
+      const actor = i.keys.find((k) => k.id === owner) || i.threads.find((t) => t.id === owner)
+      scope.approveAction = async ({ name, origin, label }, abort) => {
+        if (this.confirming || !actor || !scope.allowURL(origin) || abort.aborted) return false
+        this.confirming = true
+        try {
+          const clean = (text) => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').slice(0, 70)
+          const action = name === 'fill' ? 'заполнить поле' : 'нажать на элемент'
+          const { response } = await dialog.showMessageBox(this.win, {
+            type: 'question',
+            message: 'Разрешить агенту ' + action + '?',
+            detail: [
+              origin,
+              'Инстанс «' + clean(i.name) + '» · ' + clean(actor.name),
+              label ? 'Подпись на сайте «' + clean(label) + '»' : 'Элемент без подписи',
+              'Действие будет выполнено от вашего имени. Если вы его не ожидаете, отклоните запрос.',
+            ].join('\n\n'),
+            buttons: ['Отклонить', 'Разрешить один раз'],
+            defaultId: 0,
+            cancelId: 0,
+            signal: abort,
+          })
+          return response === 1 && !abort.aborted && scope.allowURL(origin)
+        } finally {
+          this.confirming = false
+        }
+      }
+    }
+    return scope
+  }
   permitted(ctx, raw, navigation = true) {
     if (this.policies.get(ctx.key) !== ctx || ctx.s.closing) return false
     try {
@@ -195,6 +230,7 @@ export class DesktopWindows extends Windows {
   }
   context(s, account, login = false) {
     ensure(s && !s.closing)
+    ensure(s.instance.kind !== 'protected' || (!account && !login), 'Здесь доступны только личные вкладки')
     const profile = account?.id || ''
     if (!login && s.contexts.has(profile)) return s.contexts.get(profile)
     const key = account ? 'account-' + profile : 'instance-' + s.instance.id

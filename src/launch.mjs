@@ -11,11 +11,12 @@ const env = Object.fromEntries(
     ),
   ),
 )
-const child = spawn(
-  electron,
-  [fileURLToPath(new URL('./desktop.mjs', import.meta.url)), ...process.argv.slice(2)],
-  { stdio: 'inherit', env },
-)
+const args = process.argv.slice(2)
+if (process.platform === 'darwin' && args.includes('--smoke')) args.push('--use-mock-keychain')
+const child = spawn(electron, [fileURLToPath(new URL('./desktop.mjs', import.meta.url)), ...args], {
+  stdio: 'inherit',
+  env,
+})
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => child.kill(signal))
 child.on('exit', (code) => {
   process.exitCode = code ?? 1

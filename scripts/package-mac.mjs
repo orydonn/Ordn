@@ -55,6 +55,30 @@ function prepareSource() {
   )
 }
 
+async function configureFuses(target) {
+  const { flipFuses, getCurrentFuseWire, FuseVersion, FuseV1Options: fuse, FuseState } =
+    await import('@electron/fuses')
+  // Review new fuses explicitly when upgrading Electron. Encrypted cookie
+  // profiles must never be opened with cookie encryption disabled again.
+  const policy = {
+    [fuse.RunAsNode]: false,
+    [fuse.EnableCookieEncryption]: true,
+    [fuse.EnableNodeOptionsEnvironmentVariable]: false,
+    [fuse.EnableNodeCliInspectArguments]: false,
+    [fuse.EnableEmbeddedAsarIntegrityValidation]: true,
+    [fuse.OnlyLoadAppFromAsar]: true,
+    [fuse.LoadBrowserProcessSpecificV8Snapshot]: false,
+    [fuse.GrantFileProtocolExtraPrivileges]: false,
+    [fuse.WasmTrapHandlers]: true,
+  }
+  await flipFuses(target, { version: FuseVersion.V1, strictlyRequireAllFuses: true, ...policy })
+  const actual = await getCurrentFuseWire(target)
+  for (const [key, enabled] of Object.entries(policy)) {
+    if (actual[key] !== (enabled ? FuseState.ENABLE : FuseState.DISABLE))
+      throw new Error('Electron не применил настройку ' + fuse[key])
+  }
+}
+
 async function buildApp() {
   const { packager } = await import('@electron/packager')
   const [output] = await packager({
@@ -72,15 +96,33 @@ async function buildApp() {
     prune: false,
   })
   const target = join(output, bundle)
+  await configureFuses(target)
   run('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', target])
   run('/usr/bin/codesign', ['--verify', '--deep', '--strict', target])
   const env = {
     PATH: process.env.PATH,
-    HOME: process.env.HOME,
+    HOME: mkdtempSync(join(work, 'smoke-')),
     TMPDIR: tmpdir(),
     LANG: process.env.LANG || 'en_US.UTF-8',
   }
-  execFileSync(join(target, 'Contents/MacOS', name), ['--smoke'], { stdio: 'inherit', timeout: 45000, env })
+  // Only the disposable smoke profile uses Chromium's test keychain.
+  const args = [
+    '--smoke',
+    '--use-mock-keychain',
+    '--user-data-dir=' + join(env.HOME, 'chromium'),
+    '--disable-background-networking',
+    '--no-proxy-server',
+    '--host-resolver-rules=MAP * ~NOTFOUND',
+  ]
+  const report = execFileSync(join(target, 'Contents/MacOS', name), args, {
+    stdio: ['ignore', 'pipe', 'inherit'],
+    encoding: 'utf8',
+    timeout: 45000,
+    env,
+  })
+  process.stdout.write(report)
+  if (!report.includes('Desktop checks passed.') || !report.includes('Encrypted store reopened.'))
+    throw new Error('Проверка сборки не завершилась')
   console.log(target)
 }
 

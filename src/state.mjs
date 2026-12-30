@@ -1,11 +1,14 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { mkdirSync, writeFileSync, readFileSync, renameSync, existsSync, chmodSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { isIP } from 'node:net'
 import { domainToUnicode } from 'node:url'
+import { encryptedFile, plainFile } from './storage.mjs'
 
 export const home = process.env.AGENT_BROWSER_HOME || join(homedir(), '.agent-browser')
+// Keep both the legacy (desktop) and development cookie stores out of packaged Ordn.
+export const desktopDirectory = (packaged) =>
+  process.env.AGENT_BROWSER_HOME || join(home, packaged ? 'desktop-v2' : 'desktop-dev')
 export const socketPath = (dir) => join(dir, 'control.sock')
 export const ensure = (condition, message = 'Недопустимый запрос') => {
   if (!condition) throw new Error(message)
@@ -50,20 +53,18 @@ export function site(value) {
 export const digest = (s) => createHash('sha256').update(s).digest('hex')
 const thread = (title) => ({ id: randomUUID(), name: title, messages: [] })
 export class Store {
-  constructor(dir = home) {
+  #write
+  static async openEncrypted(dir = home, safeStorage) {
+    return new Store(dir, await encryptedFile(dir, safeStorage))
+  }
+  constructor(dir = home, file = plainFile(dir)) {
     this.dir = dir
-    mkdirSync(dir, { recursive: true, mode: 0o700 })
-    chmodSync(dir, 0o700)
-    this.path = join(dir, 'instances.json')
-    this.data = existsSync(this.path)
-      ? JSON.parse(readFileSync(this.path, 'utf8'))
-      : { version: 1, accounts: [], instances: [] }
-    ensure(this.data.version === 1, 'Неизвестная версия данных')
+    this.path = file.path
+    this.data = file.data
+    this.#write = file.write
   }
   save() {
-    const tmp = this.path + '.new'
-    writeFileSync(tmp, JSON.stringify(this.data), { mode: 0o600, flush: true })
-    renameSync(tmp, this.path)
+    this.#write(this.data)
   }
   account(name, origin) {
     const value = { id: randomUUID(), name: label(name), origin: site(origin) }
@@ -81,8 +82,12 @@ export class Store {
     return i
   }
   create({ name, kind, accountIds = [], sites = [] }, issue = true) {
-    ensure(['personal', 'agent'].includes(kind), 'Укажите тип инстанса')
+    ensure(['personal', 'agent', 'protected'].includes(kind), 'Укажите тип инстанса')
     ensure(Array.isArray(accountIds) && accountIds.length <= 12 && Array.isArray(sites) && sites.length <= 30)
+    if (kind === 'protected') {
+      ensure(!accountIds.length && !sites.length, 'В этом профиле нельзя подключать сайты для агентов')
+      issue = false
+    }
     const accounts = accountIds.map((id) => this.data.accounts.find((a) => a.id === id))
     ensure(accounts.every(Boolean), 'Неизвестный профиль')
     const value = {
@@ -106,6 +111,7 @@ export class Store {
     return value.id
   }
   issue(i, name) {
+    ensure(i.kind !== 'protected', 'Для этого профиля нельзя выпускать ключи')
     const plain = 'ab1_' + randomBytes(32).toString('base64url')
     i.keys = i.keys.filter((k) => k.until > Date.now())
     ensure(i.keys.length < 30, 'Слишком много ключей')
