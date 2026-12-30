@@ -53,6 +53,10 @@
             <span id="transport" hidden></span>
             <input
               id="address"
+              role="combobox"
+              aria-autocomplete="both"
+              aria-controls="addressList"
+              aria-expanded="false"
               dir="ltr"
               type="text"
               spellcheck="false"
@@ -66,6 +70,7 @@
           <div id="notice" role="status" hidden></div>
           <button id="control" disabled><i data-icon="handoff"></i><span>Передать агенту</span></button>
         </div>
+        <div id="addressList" class="siteList" role="listbox" aria-label="Подсказки адреса" hidden></div>
         <form id="find" hidden>
           <input aria-label="Найти на странице" placeholder="Найти на странице" autocomplete="off" />
           <span id="matches"></span>
@@ -119,16 +124,25 @@
           <i data-icon="search"></i>
           <input
             id="search"
+            role="combobox"
+            aria-autocomplete="both"
+            aria-controls="searchList"
+            aria-expanded="false"
+            spellcheck="false"
             aria-label="Поиск или адрес сайта"
             placeholder="Искать в Google или ввести адрес"
             autocomplete="off"
             maxlength="4096"
           />
           <button title="Перейти" data-icon="forward"></button>
+          <div id="searchList" class="siteList" role="listbox" aria-label="Подсказки сайтов" hidden></div>
         </form>
-        <button class="shortcut" id="toChat">
-          <i data-icon="bubble"></i>Вернуться к чату <kbd>⌘ ⇧ A</kbd>
-        </button>
+        <div class="startActions">
+          <button class="shortcut" id="toChat">
+            <i data-icon="bubble"></i>Вернуться к чату <kbd>⌘ ⇧ A</kbd>
+          </button>
+          <button class="shortcut" id="siteImport" hidden></button>
+        </div>
       </section>
       <section id="failed" hidden>
         <i data-icon="globe"></i>

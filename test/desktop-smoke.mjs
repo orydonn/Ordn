@@ -80,6 +80,75 @@ export async function checkDesktop({ win, controller }) {
   await click('#close')
   await wait(() => !windows.overlay, 'protected dialog closed')
   mock(windows.context(locked))
+  const fixture = join(controller.store.dir, 'History.json')
+  writeFileSync(
+    fixture,
+    JSON.stringify({
+      history: [
+        { url: 'https://www.daily.invalid/private/path' },
+        { url: 'https://www.daily.invalid/?code=hidden', title: 'Private' },
+        { url: 'https://data.invalid/' },
+      ],
+    }),
+  )
+  const originalPicker = dialog.showOpenDialog
+  const typePrefix = (id, value) =>
+    js(`(() => {
+    const field = document.getElementById(${JSON.stringify(id)})
+    field.focus()
+    field.value = ${JSON.stringify(value)}
+    field.setSelectionRange(field.value.length, field.value.length)
+    field.dispatchEvent(new InputEvent('input', {inputType:'insertText'}))
+  })()`)
+  try {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [fixture] })
+    await click('#siteImport')
+    await wait(() => windows.overlay, 'import dialog')
+    await click('dialog .strong')
+    await until(
+      "!document.querySelector('dialog').open && document.querySelector('#siteImport').textContent.includes('2')",
+    )
+    assert.deepEqual(privateInstance.frequentSites, [
+      ['www.daily.invalid', 2],
+      ['data.invalid', 1],
+    ])
+    assert.ok(!JSON.stringify(controller.view(privateInstance)).includes('daily.invalid'))
+    await typePrefix('search', 'da')
+    await until("document.querySelector('#search').value === 'daily.invalid'")
+    assert.equal(await js("document.querySelector('#search').selectionStart"), 2)
+    await capture('safari-search')
+    await js(
+      "document.querySelector('#search').dispatchEvent(new KeyboardEvent('keydown', {key:'Escape',cancelable:true}))",
+    )
+    assert.equal(await js("document.querySelector('#search').value"), 'da')
+    await typePrefix('search', 'da')
+    await until("!document.querySelector('#searchList').hidden")
+    await js("document.querySelector('#searchBox').requestSubmit()")
+    await wait(() => windows.selected?.page.url() === 'https://www.daily.invalid/', 'open Safari domain')
+    await typePrefix('address', 'da')
+    await wait(() => windows.suggestionRows === 3, 'native page makes room for list')
+    assert.equal(windows.activeView.getBounds().y, 92 + 8 + 34 * 3)
+    assert.equal(await js("document.querySelector('#addressList').getBoundingClientRect().height"), 110)
+    await capture('safari-address')
+    await js(
+      "address.dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowDown',cancelable:true})); address.form.requestSubmit()",
+    )
+    await wait(() => windows.selected?.page.url() === 'https://data.invalid/', 'arrow chooses second result')
+    await wait(() => windows.activeView.getBounds().y === 92, 'restore page bounds')
+    await typePrefix('address', 'da')
+    await until("!document.querySelector('#addressList').hidden")
+    await click('#addressList [role=option]:last-child')
+    await wait(
+      () => windows.selected.page.url() === 'https://www.google.com/search?q=da',
+      'search typed prefix',
+    )
+    await click('#new')
+    await until("!document.querySelector('#start').hidden")
+    const [visited] = locked.tabs.values()
+    windows.dispose(visited)
+  } finally {
+    dialog.showOpenDialog = originalPicker
+  }
   const waitForSearch = (query) => {
     const expected = 'https://www.google.com/search?' + new URLSearchParams({ q: query })
     return wait(() => {
@@ -164,6 +233,21 @@ export async function checkDesktop({ win, controller }) {
   assert.equal(locked.enabled, false)
   await controller.start('personal')
   const personal = windows.active
+  assert.deepEqual(
+    (
+      await js(
+        'window.desktop.call(' +
+          JSON.stringify({
+            op: 'matchSites',
+            text: 'da',
+            instance: personal.instance.id,
+            tab: personal.selected,
+          }) +
+          ')',
+      )
+    ).value,
+    [],
+  )
   mock(windows.context(personal))
   await until("document.querySelector('.instance.active b')?.textContent === 'Личное'")
   await capture('chat')
@@ -472,6 +556,7 @@ export async function checkDesktop({ win, controller }) {
     dialog.showMessageBox = async () => ({ response: 1 })
     await click('dialog button.danger')
     await wait(() => privateGuest.isDestroyed() && !windows.overlay && windows.selected?.blank, 'clear data')
+    assert.equal(privateInstance.frequentSites, undefined)
   } finally {
     dialog.showMessageBox = originalDialog
   }

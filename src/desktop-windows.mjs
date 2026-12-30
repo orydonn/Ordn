@@ -74,6 +74,7 @@ export class DesktopWindows extends Windows {
     this.overlay = false
     this.narrow = false
     this.finding = false
+    this.suggestionRows = 0
     this.activeView = null
   }
   bind(win) {
@@ -119,7 +120,8 @@ export class DesktopWindows extends Windows {
   fit(tab, foreground) {
     const [w, h] = (this.size ??= this.win.getContentSize())
     const x = foreground && this.narrow ? 0 : 242
-    const y = 92 + (foreground && this.finding ? 42 : 0)
+    const suggestions = foreground && this.suggestionRows ? 8 + this.suggestionRows * 34 : 0
+    const y = 92 + (foreground && this.finding ? 42 : 0) + suggestions
     const width = Math.max(1, w - x)
     const height = Math.max(1, h - y)
     const prev = tab.bounds
@@ -170,6 +172,7 @@ export class DesktopWindows extends Windows {
     }
     ensure(!s.closing)
     this.endFind()
+    this.suggestionRows = 0
     this.current = i.id
     this.update(true)
   }
@@ -465,7 +468,10 @@ export class DesktopWindows extends Windows {
   select(s, id) {
     ensure(id === 'chat' || s.tabs.has(id), 'Вкладка закрыта')
     const current = this.active === s
-    if (current) this.endFind()
+    if (current) {
+      this.endFind()
+      this.suggestionRows = 0
+    }
     s.selected = id
     const page = s.tabs.get(id)?.page
     if (current && page) this.userFocused.add(page)
@@ -567,7 +573,7 @@ export class DesktopWindows extends Windows {
       type: 'warning',
       message: 'Удалить данные сайтов в «Только я»?',
       detail:
-        'Личные вкладки закроются. Несохранённые данные исчезнут, на сайтах потребуется войти заново. Чаты Ordn, пароли в Связке ключей и другие профили сохранятся.',
+        'Личные вкладки закроются. Подсказки из Safari и несохранённые данные исчезнут, на сайтах потребуется войти заново. Чаты Ordn, пароли в Связке ключей и другие профили сохранятся.',
       buttons: ['Отмена', 'Закрыть вкладки и удалить'],
       defaultId: 0,
       cancelId: 0,

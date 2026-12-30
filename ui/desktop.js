@@ -342,6 +342,12 @@ function toolbar(t, switched) {
   setIfChanged($('#accounts'), 'hidden', personal)
   setIfChanged($('#access'), 'hidden', personal)
   setIfChanged($('#protection'), 'hidden', !personal)
+  setIfChanged($('#siteImport'), 'hidden', !personal)
+  setIfChanged(
+    $('#siteImport'),
+    'textContent',
+    state.siteCount ? 'Сайты из Safari · ' + state.siteCount : 'Импорт из Safari',
+  )
   setIfChanged(bar.find, 'hidden', !state.finding)
   setIfChanged(bar.conversation, 'hidden', !!t)
   setIfChanged(bar.start, 'hidden', !t?.blank)
@@ -522,6 +528,7 @@ async function render() {
   const switchedThread = thread !== next.thread.id
   if (switchedThread) saveDraft()
   const previousControl = current?.enabled
+  if (switched || state?.siteCount !== next.siteCount) closeSiteList()
   state = next
   current = state.instances.find((i) => i.id === state.id)
   if (switched || previousControl !== current.enabled) $('#notice').hidden = true
@@ -561,8 +568,113 @@ async function go(value) {
   address.blur()
   await call('focusContent')
 }
-$('#url').onsubmit = wrap(() => go(address.value))
-$('#searchBox').onsubmit = wrap(() => go($('#search').value))
+// Keep the raw query so Escape, Backspace and the search option never send a
+// suggested address to Google. Late replies belong only to their original tab.
+let suggestions,
+  lookup = 0
+function closeSiteList(restore = false) {
+  lookup++
+  if (!suggestions) return
+  const { field, list, text, inline } = suggestions
+  suggestions = null
+  if (restore && inline) field.value = text
+  field.setAttribute('aria-expanded', 'false')
+  field.removeAttribute('aria-activedescendant')
+  list.replaceChildren()
+  list.hidden = true
+  if (field === address) window.desktop.suggestionRows(state.id, state.selected, 0)
+}
+function highlightSite(index) {
+  const { field, list } = suggestions
+  suggestions.index = index
+  for (const [i, row] of [...list.children].entries()) {
+    row.setAttribute('aria-selected', String(i === index))
+    row.lastElementChild.textContent = i === index ? '↵' : ''
+  }
+  if (index >= 0) {
+    const row = list.children[index]
+    field.setAttribute('aria-activedescendant', row.id)
+    if (list.scrollHeight > list.clientHeight) row.scrollIntoView({ block: 'nearest' })
+  }
+}
+async function suggestSites(field, event) {
+  const text = field.value
+  const request = ++lookup
+  if (
+    !state?.siteCount ||
+    tab()?.temporary ||
+    event.isComposing ||
+    !text ||
+    text.length > 253 ||
+    field.selectionStart !== text.length ||
+    field.selectionEnd !== text.length ||
+    !/^[\p{L}\p{M}\p{N}.-]+$/u.test(text)
+  )
+    return closeSiteList()
+  // Disable the old selection immediately, including when Enter follows a keystroke.
+  if (suggestions) {
+    suggestions.index = -1
+    suggestions.inline = false
+  }
+  const matches = await call('matchSites', { text, tab: state.selected }).catch(() => [])
+  if (lookup !== request || field.value !== text || document.activeElement !== field || modal.open) return
+  if (!matches.length) return closeSiteList()
+  const list = $('#' + field.getAttribute('aria-controls'))
+  const items = [...matches, { host: null }]
+  const inline =
+    event.inputType === 'insertText' && matches[0].completion && field.selectionStart === text.length
+  suggestions = { field, list, text, items, inline, index: -1 }
+  list.replaceChildren(
+    ...items.map(({ host }, i) => {
+      const label = host || (text.includes('.') ? 'Перейти к введённому адресу' : 'Искать в Google')
+      const row = box('siteOption', icon(host ? 'globe' : 'search'), el('span', label), el('small'))
+      row.id = list.id + i
+      row.setAttribute('role', 'option')
+      row.onmousedown = (e) => e.preventDefault()
+      row.onclick = wrap(async () => {
+        if (request !== lookup) return
+        closeSiteList()
+        await go(host || text)
+      })
+      return row
+    }),
+  )
+  field.setAttribute('aria-expanded', 'true')
+  list.hidden = false
+  if (field === address) window.desktop.suggestionRows(state.id, state.selected, items.length)
+  if (inline) {
+    field.value = matches[0].completion
+    field.setSelectionRange(text.length, field.value.length)
+  }
+  highlightSite(inline ? 0 : -1)
+}
+for (const field of [address, $('#search')]) {
+  field.addEventListener('input', (e) => suggestSites(field, e))
+  field.addEventListener('blur', () => closeSiteList(true))
+  field.addEventListener('keydown', (event) => {
+    if (event.isComposing || suggestions?.field !== field) return
+    const { items, index, text, inline } = suggestions
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      closeSiteList(true)
+    } else if (['ArrowDown', 'ArrowUp'].includes(event.key)) {
+      event.preventDefault()
+      if (inline) field.value = text
+      suggestions.inline = false
+      const delta = event.key === 'ArrowDown' ? 1 : -1
+      highlightSite(index < 0 && delta < 0 ? items.length - 1 : (index + delta + items.length) % items.length)
+    } else if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
+      closeSiteList()
+    }
+  })
+  field.form.onsubmit = wrap(() => {
+    const chosen = suggestions?.field === field && suggestions.index >= 0 ? suggestions : null
+    const value = chosen ? chosen.items[chosen.index].host || chosen.text : field.value
+    closeSiteList()
+    return go(value)
+  })
+}
+window.addEventListener('blur', () => closeSiteList(true))
 address.onfocus = () => {
   address.select()
   showConnection(tab())
@@ -577,7 +689,7 @@ address.oninput = () => {
   $('#notice').hidden = true
 }
 address.onkeydown = (e) => {
-  if (e.key === 'Escape') {
+  if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing) {
     address.value = tab()?.url || ''
     address.blur()
     call('focusContent').catch(error)
@@ -651,6 +763,59 @@ for (const [id, name] of Object.entries({
 }))
   $('#' + id).onclick = wrap(() => action(name))
 $('#reload').onclick = wrap(() => call(tab()?.loading ? 'stopLoad' : 'reload'))
+function safariSettings() {
+  const count = state.siteCount
+  const status = el(
+    'p',
+    count ? 'Сохранено доменов — ' + count + '. Новый импорт заменит список.' : 'Список пока пуст.',
+  )
+  const choose = btn(
+    count ? 'Заменить список из файла…' : 'Выбрать файл…',
+    async () => {
+      choose.disabled = true
+      try {
+        const total = await call('importSafari')
+        if (!total) return
+        modal.close()
+        await refresh()
+        notice('Добавлено сайтов из Safari — ' + total)
+      } finally {
+        choose.disabled = false
+      }
+    },
+    'strong',
+  )
+  const clear = btn('Удалить все подсказки', () => {
+    dialog(
+      'Удалить подсказки из Safari?',
+      el('p', 'Сайты исчезнут из обеих строк поиска. Данные в Safari и входы в Ordn сохранятся.'),
+      btn(
+        'Удалить подсказки',
+        async () => {
+          await call('forgetSites')
+          modal.close()
+        },
+        'danger',
+      ),
+    )
+  })
+  clear.hidden = !count
+  dialog(
+    'Сайты из Safari',
+    status,
+    el(
+      'p',
+      'В Safari выберите «Файл» → «Экспортировать данные браузера в файл…» и отметьте только «История». Выберите полученный ZIP или History.json.',
+    ),
+    el(
+      'p',
+      'Ordn сохраняет только домены и число посещений в «Только я». После импорта удалите незашифрованный архив.',
+    ),
+    choose,
+    clear,
+  )
+}
+$('#siteImport').onclick = safariSettings
 function protection() {
   dialog(
     'Только я',
@@ -672,6 +837,7 @@ function protection() {
           'Запущена версия для разработки. Используйте тестовые аккаунты. Для личного входа откройте сборку Ordn для Mac.',
           'danger',
         ),
+    btn('Сайты из Safari…', safariSettings),
     btn('Создать инстанс для работы с агентом', create, 'strong'),
     btn(
       'Удалить данные личных сайтов…',

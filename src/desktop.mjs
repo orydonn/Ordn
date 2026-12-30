@@ -10,7 +10,7 @@ import {
   protocol,
   powerMonitor,
 } from 'electron'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
@@ -22,12 +22,16 @@ import { checkUpdates } from './update-check.mjs'
 import { serveGateway } from './gateway.mjs'
 import { desktopDirectory, ensure, Store } from './state.mjs'
 import { prepareChromiumProfile } from './storage.mjs'
+import { collectSites, matchSites, replaceSites } from './frequent-sites.mjs'
 
 process.umask(0o077)
 takeProviderKey()
 delete process.env.AGENT_BROWSER_KEY
 delete process.env.SSLKEYLOGFILE
 const smoke = process.argv.includes('--smoke')
+const importFile = process.argv
+  .find((arg) => arg.startsWith('--import-safari='))
+  ?.slice('--import-safari='.length)
 if (unsafeLaunch(app.commandLine, process.argv, smoke)) {
   console.error('Запуск Ordn с отключённой защитой или внешней отладкой запрещён.')
   process.exit(1)
@@ -105,7 +109,8 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, finish)
 
 function connect() {
   const windows = controller.windows
-  let issuedKey
+  let issuedKey,
+    importing = false
   // Coalesce bursts of provider tokens and MCP events without waking an
   // idle renderer. A view requested in the meantime already includes them.
   let progress, viewedThread
@@ -138,8 +143,20 @@ function connect() {
   ipcMain.on('browser:overlay', (event, open) => {
     if (!trusted(event)) return
     windows.overlay = open === true
+    windows.suggestionRows = 0
     if (!windows.overlay) issuedKey = undefined
     windows.layout(true)
+  })
+  // WebContentsView draws above the shell. Reserve just the list height while
+  // typing, leaving the page visible and the address field in focus.
+  ipcMain.on('browser:suggestions', (event, instance, tab, rows) => {
+    if (!trusted(event) || windows.overlay || !Number.isInteger(rows) || rows < 0 || rows > 5) return
+    const s = windows.active
+    if (s?.instance.kind !== 'protected' || s.instance.id !== instance || s.selected !== tab) return
+    if (windows.suggestionRows !== rows) {
+      windows.suggestionRows = rows
+      windows.layout()
+    }
   })
   ipcMain.handle('browser:command', async (event, msg) => {
     try {
@@ -159,10 +176,34 @@ function connect() {
             narrow: windows.narrow,
             finding: windows.finding,
             packaged: app.isPackaged && process.platform === 'darwin',
+            siteCount: i.kind === 'protected' ? (i.frequentSites?.length ?? 0) : 0,
           },
         }
       }
       ensure(msg.instance === i.id, 'Инстанс уже сменился')
+      if (msg.op === 'matchSites') {
+        ensure(!windows.overlay && msg.tab === s.selected && !windows.selected?.ctx?.temporary)
+        return { value: matchSites(i, msg.text) }
+      }
+      if (msg.op === 'importSafari' || msg.op === 'forgetSites') {
+        ensure(i.kind === 'protected' && windows.overlay && !s.clearing && !importing)
+        if (msg.op === 'forgetSites') return { value: replaceSites(controller.store, i, []) }
+        importing = true
+        try {
+          const picked = await dialog.showOpenDialog(win, {
+            title: 'История Safari',
+            buttonLabel: 'Импортировать сайты',
+            properties: ['openFile', 'dontAddToRecent'],
+            filters: [{ name: 'История Safari', extensions: ['zip', 'json'] }],
+          })
+          if (picked.canceled || !picked.filePaths.length) return {}
+          const rows = await collectSites(picked.filePaths[0])
+          ensure(!closing && s === windows.active && !s.closing && windows.overlay)
+          return { value: replaceSites(controller.store, i, rows) }
+        } finally {
+          importing = false
+        }
+      }
       if (msg.op === 'copyKey') {
         const { key } = controller.store.lookup(msg.token)
         ensure(windows.overlay && issuedKey?.id === key.id && issuedKey.session === s, 'Ключ уже скрыт')
@@ -170,8 +211,10 @@ function connect() {
         return {}
       }
       if (msg.op === 'clearPersonalData') {
-        ensure(i.kind === 'protected' && windows.overlay)
-        return { value: await windows.clearPersonalData(s) }
+        ensure(i.kind === 'protected' && windows.overlay && !importing)
+        const cleared = await windows.clearPersonalData(s)
+        if (cleared && i.frequentSites) replaceSites(controller.store, i, [])
+        return { value: cleared }
       }
       const value = windowOps.has(msg.op) ? await windows.command(msg) : await controller.call(i, msg)
       if (msg.op === 'key' || msg.op === 'create') {
@@ -300,6 +343,23 @@ async function start() {
   await app.whenReady()
   const encrypt = process.platform === 'darwin' && (!smoke || app.commandLine.hasSwitch('use-mock-keychain'))
   const store = encrypt ? await Store.openEncrypted(dir, safeStorage) : undefined
+  // Explicit, offline first import. No socket, website, provider or shell is started.
+  // Replacing an existing list requires using the interactive settings instead.
+  if (importFile && !smoke) {
+    ensure(
+      store && app.isPackaged && isAbsolute(importFile),
+      'Нужна сборка для Mac и полный путь к экспорту.',
+    )
+    const personal = store.data.instances.find((instance) => instance.kind === 'protected')
+    ensure(personal && !personal.frequentSites?.length, 'Повторный импорт доступен в настройках профиля.')
+    const rows = await collectSites(importFile)
+    replaceSites(store, personal, rows)
+    const verified = await Store.openEncrypted(dir, safeStorage)
+    ensure(JSON.stringify(verified.instance(personal.id).frequentSites) === JSON.stringify(rows))
+    console.log('Safari sites verified: ' + rows.length)
+    await finish()
+    return
+  }
   controller = new Controller({ dir, store, WindowManager: DesktopWindows })
   if (!smoke) {
     const pause = () => {
@@ -374,7 +434,7 @@ async function start() {
   setTimeout(background, 10000).unref()
   setInterval(background, 24 * 3600000).unref()
 }
-if (!smoke && !app.requestSingleInstanceLock()) app.quit()
+if (!smoke && !app.requestSingleInstanceLock()) app.exit(importFile ? 1 : 0)
 else {
   app.on('second-instance', () => {
     if (win && !win.isDestroyed()) {
@@ -385,7 +445,7 @@ else {
   start().catch(async (e) => {
     exitCode = 1
     console.error(e)
-    if (!smoke) dialog.showErrorBox('Agent Browser', e.message.split('\n')[0])
+    if (!smoke && !importFile) dialog.showErrorBox('Agent Browser', e.message.split('\n')[0])
     await finish()
   })
 }
