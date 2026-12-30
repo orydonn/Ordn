@@ -9,7 +9,14 @@ const url = 'https://demo.invalid/'
 
 function fixture({ classic = false } = {}) {
   const windows = new Windows({ store: { data: { accounts: [] } }, chatURL: 'https://chat.invalid/' })
-  const instance = { id: 'one', sites: [new URL(url).origin], accountIds: [], threads: [], keys: [] }
+  const instance = {
+    id: 'one',
+    kind: 'personal',
+    sites: [new URL(url).origin],
+    accountIds: [],
+    threads: [{ id: 'creator' }],
+    keys: [],
+  }
   const controller = new AbortController()
   const creating = Promise.withResolvers()
   const created = Promise.withResolvers()
@@ -24,6 +31,7 @@ function fixture({ classic = false } = {}) {
     },
   }
   const s = {
+    instance,
     enabled: true,
     chat: {},
     ...(classic ? { userTabs: new WeakMap() } : { selected: 'chat', tabs }),

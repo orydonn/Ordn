@@ -11,7 +11,13 @@ function stub(t, provider) {
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const app = new Controller({ dir, provider })
   const { instance: i } = app.store.create({ name: 'Test', kind: 'agent', sites: ['demo.invalid'] }, false)
-  app.windows.sessions.set(i.id, { chat: {}, tabs: new Map(), contexts: new Map() })
+  app.windows.sessions.set(i.id, {
+    instance: i,
+    owners: new WeakMap(),
+    chat: {},
+    tabs: new Map(),
+    contexts: new Map(),
+  })
   const id = i.threads[0].id
   const send = async (text, useBrowser = false) => {
     await app.call(i, { op: 'send', thread: id, text, provider: 'mock', useBrowser })

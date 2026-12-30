@@ -1,8 +1,35 @@
 import assert from 'node:assert/strict'
-import { writeFileSync, mkdirSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, writeFileSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { dialog } from 'electron'
+import { app, clipboard, dialog } from 'electron'
+import { pauseAgents } from '../src/desktop-policy.mjs'
+
+// This only runs inside the packaging smoke test with its disposable profile.
+// Check the storage representation of a synthetic cookie without reading any values.
+async function checkCookieEncryption(partition, dir) {
+  const root = partition.storagePath
+  assert.ok(root.startsWith(join(dir, 'chromium', 'Partitions') + '/'))
+  await partition.cookies.set({
+    url: 'https://fixture.invalid/',
+    name: 'ordn_smoke',
+    value: 'sample',
+    httpOnly: true,
+    secure: true,
+    expirationDate: Date.now() / 1000 + 300,
+  })
+  await partition.cookies.flushStore()
+  const path = [join(root, 'Cookies'), join(root, 'Network', 'Cookies')].find(existsSync)
+  assert.ok(path)
+  const query =
+    "SELECT count(*) FROM cookies WHERE name='ordn_smoke' AND host_key='fixture.invalid' AND length(value)=0 AND length(encrypted_value)>0"
+  const count = execFileSync('/usr/bin/sqlite3', ['-init', '/dev/null', '-readonly', path, query], {
+    encoding: 'utf8',
+  })
+  assert.equal(count.trim(), '1')
+  console.log('Encrypted cookie verified.')
+}
 
 export async function checkDesktop({ win, controller }) {
   const ui = win.webContents
@@ -70,9 +97,63 @@ export async function checkDesktop({ win, controller }) {
   await enter('demo.invalid/private')
   await wait(() => windows.selected?.page?.url() === 'https://demo.invalid/private', 'private tab')
   const privateGuest = windows.selected.page.webContents
+  await until("!!document.querySelector('#scheme .lock')")
+  assert.equal(await js('document.title'), 'Только я — Agent Browser')
+  await js("address.focus(); address.value = 'other.invalid'; address.dispatchEvent(new Event('input'))")
+  assert.equal(await js("!!document.querySelector('#scheme .lock')"), false)
+  await js("address.blur(); address.dispatchEvent(new Event('blur'))")
+  assert.equal(await js("document.querySelector('#address').value"), 'https://demo.invalid/private')
+  assert.equal(await js("!!document.querySelector('#scheme .lock')"), true)
+  const personalContext = windows.context(locked)
+  if (app.isPackaged && process.platform === 'darwin')
+    await checkCookieEncryption(personalContext.partition, controller.store.dir)
+  for (const navigation of [true, false])
+    assert.equal(windows.permitted(personalContext, 'http://demo.invalid/unsafe', navigation), false)
+  for (const name of ['will-frame-navigate', 'will-redirect']) {
+    let blocked = false
+    privateGuest.emit(name, {
+      isMainFrame: true,
+      url: 'http://demo.invalid/unsafe',
+      preventDefault: () => {
+        blocked = true
+      },
+    })
+    assert.equal(blocked, true)
+  }
   await privateGuest.executeJavaScript("localStorage.setItem('test','private')")
   await privateGuest.executeJavaScript("document.cookie='fixture=private; Secure; SameSite=Strict; Path=/'")
   assert.equal(await privateGuest.executeJavaScript('document.cookie'), 'fixture=private')
+  const originalDialog = dialog.showMessageBox
+  try {
+    let choice = 0
+    dialog.showMessageBox = async (parent, options) => {
+      assert.equal(parent, win)
+      assert.equal(options.defaultId, 0)
+      assert.equal(options.cancelId, 0)
+      assert.doesNotMatch(options.detail, /private-query/)
+      return { response: choice }
+    }
+    const http = 'http://demo.invalid/?private-query'
+    await windows.command({ op: 'navigate', value: http })
+    assert.equal(locked.tabs.size, 1)
+    const isolated = windows.context(locked, null, false, true)
+    assert.equal(isolated.partition.isPersistent(), false)
+    isolated.partition.protocol.handle('http', () => new Response('temporary'))
+    mock(isolated)
+    choice = 1
+    await windows.command({ op: 'navigate', value: http })
+    await wait(() => windows.selected?.page.url() === http, 'isolated HTTP tab')
+    await until("document.querySelector('#transport').textContent === 'Не защищено'")
+    await enter('https://demo.invalid/')
+    await wait(() => windows.selected?.page.url() === 'https://demo.invalid/', 'temporary HTTPS')
+    const separate = windows.selected.page.webContents
+    assert.equal(await separate.executeJavaScript("localStorage.getItem('test')"), null)
+    assert.equal(await separate.executeJavaScript('document.cookie'), '')
+    windows.dispose(windows.selected)
+    await wait(() => windows.selected?.page.webContents === privateGuest, 'return to personal tab')
+  } finally {
+    dialog.showMessageBox = originalDialog
+  }
   assert.equal(windows.webTabs(privateInstance)[0].grant, undefined)
   assert.throws(() => controller.store.issue(privateInstance, 'key'))
   for (const op of ['control', 'site', 'key', 'login', 'accountTab'])
@@ -168,7 +249,8 @@ export async function checkDesktop({ win, controller }) {
   await wait(() => !personal.enabled, 'stop control')
   await controller.call(personal.instance, { op: 'control', enabled: true, confirmActions: false })
   assert.equal(
-    windows.scope(personal.instance, new AbortController().signal, 'other').approveAction,
+    windows.scope(personal.instance, new AbortController().signal, personal.instance.threads[0].id)
+      .approveAction,
     undefined,
   )
   await controller.call(personal.instance, { op: 'control', enabled: false })
@@ -189,11 +271,33 @@ export async function checkDesktop({ win, controller }) {
   await until("!!document.querySelector('[name=token]')")
   const token = await js("document.querySelector('[name=token]').value")
   const { i } = controller.store.lookup(token)
+  const write = clipboard.writeText
+  let copies = 0
+  clipboard.writeText = (value) => {
+    if (value === token) copies++
+  }
+  try {
+    await click('dialog .actions button')
+    await until("document.querySelector('dialog .actions button').textContent === 'Скопировано'")
+    assert.equal(copies, 1)
+  } finally {
+    clipboard.writeText = write
+  }
   await click('dialog .strong')
   await until(
     "document.querySelector('.instance.active b').textContent==='Исследование' && !document.querySelector('dialog').open",
   )
   await wait(() => !windows.overlay, 'modal close')
+  clipboard.writeText = () => {
+    copies++
+  }
+  try {
+    const request = JSON.stringify({ op: 'copyKey', token, instance: i.id })
+    assert.ok((await js('window.desktop.call(' + request + ')')).error)
+    assert.equal(copies, 1)
+  } finally {
+    clipboard.writeText = write
+  }
   assert.equal(windows.active.instance, i)
   assert.equal(windows.active.selected, 'chat')
   assert.equal(await js("document.querySelector('textarea').value"), '')
@@ -323,7 +427,8 @@ export async function checkDesktop({ win, controller }) {
   await wait(() => windows.selected?.page.url() === 'https://demo.invalid/', 'login')
   await controller.call(personal.instance, { op: 'control', enabled: true })
   const signal = new AbortController().signal
-  assert.deepEqual(windows.scope(personal.instance, signal, 'other').pages(), [])
+  const personalOwner = personal.instance.threads[0].id
+  assert.deepEqual(windows.scope(personal.instance, signal, personalOwner).pages(), [])
   const team = controller.store.create({ name: 'Команда', kind: 'agent', accountIds: [profile.id] })
   await assert.rejects(windows.start(team.instance), /занят/)
   await windows.selected.page.webContents.executeJavaScript("localStorage.setItem('test','account-only')")
@@ -336,7 +441,7 @@ export async function checkDesktop({ win, controller }) {
     await windows.selected.page.webContents.executeJavaScript("localStorage.getItem('test')"),
     'account-only',
   )
-  assert.equal(windows.scope(team.instance, signal, 'other').pages().length, 1)
+  assert.equal(windows.scope(team.instance, signal, team.instance.threads[0].id).pages().length, 1)
   await windows.start(personal.instance)
   await windows.stop(team.instance)
   assert.equal(windows.leases.size, 0)
@@ -348,6 +453,33 @@ export async function checkDesktop({ win, controller }) {
   assert.throws(() => controller.store.lookup(temporary))
   await windows.start(privateInstance)
   assert.equal(await privateGuest.executeJavaScript("localStorage.getItem('test')"), 'private')
-  assert.deepEqual(windows.scope(personal.instance, signal, 'other').pages(), [])
+  assert.deepEqual(windows.scope(personal.instance, signal, personalOwner).pages(), [])
+  await controller.call(personal.instance, { op: 'control', enabled: true, confirmActions: false })
+  await pauseAgents(controller)
+  assert.equal(personal.enabled, false)
+  assert.equal(personal.confirmActions, true)
+  await until("document.querySelector('#control span').textContent === 'Только я'")
+  await click('#protection')
+  await wait(() => windows.overlay, 'protection settings')
+  try {
+    dialog.showMessageBox = async (_parent, options) => {
+      assert.equal(options.defaultId, options.cancelId)
+      return { response: 0 }
+    }
+    assert.equal(await windows.clearPersonalData(locked), false)
+    assert.equal(await privateGuest.executeJavaScript('document.cookie'), 'fixture=private')
+    await assert.rejects(windows.clearPersonalData(personal))
+    dialog.showMessageBox = async () => ({ response: 1 })
+    await click('dialog button.danger')
+    await wait(() => privateGuest.isDestroyed() && !windows.overlay && windows.selected?.blank, 'clear data')
+  } finally {
+    dialog.showMessageBox = originalDialog
+  }
+  await enter('demo.invalid/private')
+  await wait(() => windows.selected?.page?.url() === 'https://demo.invalid/private', 'clean personal tab')
+  const cleanGuest = windows.selected.page.webContents
+  assert.equal(await cleanGuest.executeJavaScript("localStorage.getItem('test')"), null)
+  assert.equal(await cleanGuest.executeJavaScript('document.cookie'), '')
+  assert.equal(await other.executeJavaScript("document.querySelector('input').value"), 'Казань')
   console.log('Desktop checks passed. Navigation, tabs, isolated agents, handoff, chat and drafts.')
 }

@@ -289,6 +289,7 @@ const bar = {
   forward: $('#forward'),
   reload: $('#reload'),
   scheme: $('#scheme'),
+  transport: $('#transport'),
   shortcut: $('#url kbd'),
   control: $('#control'),
   hand: $('#control i'),
@@ -298,6 +299,25 @@ const bar = {
   start: $('#start'),
   failed: $('#failed'),
   error: $('#failed p'),
+}
+function showConnection(t) {
+  const editing = document.activeElement === address
+  const secure = !editing && t?.secure && address.value === t.url
+  const http = t?.url?.startsWith('http:')
+  const warning = http ? 'Не защищено' : t?.temporary ? 'Временная' : !state?.packaged ? 'Для тестов' : ''
+  setIfChanged(bar.transport, 'textContent', warning)
+  setIfChanged(bar.transport, 'hidden', !warning)
+  setIfChanged(
+    bar.transport,
+    'title',
+    http
+      ? 'HTTP без шифрования. Не вводите здесь пароли.'
+      : t?.temporary
+        ? 'Вкладка без личных cookies и автозаполнения.'
+        : 'Запуск из исходников. Используйте тестовые аккаунты.',
+  )
+  setIfChanged(bar.scheme, 'title', secure ? 'HTTPS · ' + t.host : '')
+  symbol(bar.scheme, editing || !t?.url ? 'search' : secure ? 'lock' : 'globe')
 }
 function toolbar(t, switched) {
   const personal = current.kind === 'protected'
@@ -309,7 +329,7 @@ function toolbar(t, switched) {
   symbol(bar.reload, t?.loading ? 'x' : 'reload')
   if (switched || document.activeElement !== address) setIfChanged(address, 'value', t?.url || '')
   setIfChanged(address, 'placeholder', t ? 'Поиск или адрес сайта' : 'Поиск или адрес сайта в новой вкладке')
-  symbol(bar.scheme, t?.secure ? 'lock' : t?.url ? 'globe' : 'search')
+  showConnection(t)
   setIfChanged(bar.shortcut, 'hidden', !!t?.url)
   setIfChanged(bar.control, 'disabled', false)
   bar.control.classList.toggle('granted', current.enabled)
@@ -510,7 +530,11 @@ async function render() {
   renderSidebar()
   renderTabs()
   const t = tab()
-  const title = (t?.title || state.thread.name) + ' · ' + current.name + ' — Agent Browser'
+  // Keep private page titles, including URL fallbacks, out of the system window list.
+  const title =
+    current.kind === 'protected'
+      ? 'Только я — Agent Browser'
+      : (t?.title || state.thread.name) + ' · ' + current.name + ' — Agent Browser'
   if (document.title !== title) document.title = title
   toolbar(t, switched)
   renderChat(switchedThread)
@@ -539,8 +563,17 @@ async function go(value) {
 }
 $('#url').onsubmit = wrap(() => go(address.value))
 $('#searchBox').onsubmit = wrap(() => go($('#search').value))
-address.onfocus = () => address.select()
+address.onfocus = () => {
+  address.select()
+  showConnection(tab())
+}
+address.onblur = () => {
+  address.value = tab()?.url || ''
+  address.scrollLeft = 0
+  showConnection(tab())
+}
 address.oninput = () => {
+  showConnection(tab())
   $('#notice').hidden = true
 }
 address.onkeydown = (e) => {
@@ -629,8 +662,28 @@ function protection() {
       'p',
       'В чат можно писать как обычно. Текст переписки получает выбранный провайдер. Не отправляйте пароли и коды входа.',
     ),
-    el('p', 'Для задач с сайтами откройте другой инстанс. Войдите в нужный аккаунт там отдельно.'),
+    state.packaged
+      ? el(
+          'p',
+          'Личные сайты открываются по HTTPS. Значения cookies зашифрованы на диске. Другие данные сайтов, например локальное хранилище, могут сохраняться открытым текстом.',
+        )
+      : el(
+          'p',
+          'Запущена версия для разработки. Используйте тестовые аккаунты. Для личного входа откройте сборку Ordn для Mac.',
+          'danger',
+        ),
     btn('Создать инстанс для работы с агентом', create, 'strong'),
+    btn(
+      'Удалить данные личных сайтов…',
+      async () => {
+        if (await call('clearPersonalData')) {
+          modal.close()
+          await refresh()
+          notice('Данные сайтов в «Только я» удалены.')
+        }
+      },
+      'danger',
+    ),
   )
 }
 $('#protection').onclick = protection

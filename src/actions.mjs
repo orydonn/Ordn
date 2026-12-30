@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
+import { containsAccessKey } from './omnibox.mjs'
 
 const tab = { type: 'string', minLength: 1, maxLength: 128 }
 const url = { type: 'string', minLength: 1, maxLength: 4096 }
@@ -72,7 +73,7 @@ export const tools = [
   ),
 ]
 
-class ActionError extends Error {}
+export class ActionError extends Error {}
 function fail(message) {
   throw new ActionError(message)
 }
@@ -100,11 +101,17 @@ function validate(name, args) {
           (rule.pattern && !new RegExp(rule.pattern).test(v)))
     )
       fail('Invalid arguments')
+    if (typeof v === 'string' && containsAccessKey(v)) fail('Access keys are not allowed in tool arguments')
   }
 }
 
+function checkGrant(scope) {
+  scope.signal?.throwIfAborted()
+  if (scope.isActive !== undefined && scope.isActive() !== true) fail('Tab unavailable')
+}
+
 function allowed(scope, raw, origin) {
-  if (!URL.canParse(raw)) return false
+  if (!URL.canParse(raw) || containsAccessKey(raw)) return false
   const url = new URL(raw)
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return false
   if (origin && url.origin !== origin) return false
@@ -116,7 +123,7 @@ function allowed(scope, raw, origin) {
 }
 
 function checkAccess(scope, page, origin) {
-  scope.signal?.throwIfAborted()
+  checkGrant(scope)
   if (!page || page.isClosed() || !allowed(scope, page.url(), origin)) fail('Tab unavailable')
 }
 
@@ -176,8 +183,11 @@ async function listTabs(scope) {
     if (scope.ownsPage) info.owned = scope.ownsPage(page) === true
     return info
   })
-  scope.signal?.throwIfAborted()
-  return scope.accounts?.length ? { tabs, accounts: scope.accounts } : { tabs }
+  checkGrant(scope)
+  const accounts = (scope.accounts ?? [])
+    .filter((a) => allowed(scope, a.origin))
+    .map(({ origin, name }) => ({ origin, name }))
+  return accounts.length ? { tabs, accounts } : { tabs }
 }
 
 // This fixed function runs in a separate JavaScript world of the top frame.
@@ -499,7 +509,7 @@ async function interact(scope, entry, name, args, signal = scope.signal) {
       })
       check(scope, entry)
       if (exceptionDetails || !result.value) fail('Unable to access the document')
-      if (result.value.error) fail(result.value.error)
+      if (result.value.error) fail('Control unavailable or stale. Take a new snapshot.')
       if (name !== 'wait_for_text' || result.value.found) return result.value
       await delay(100, undefined, { signal })
     }
@@ -528,7 +538,14 @@ async function interact(scope, entry, name, args, signal = scope.signal) {
 
 export async function execute(name, args, scope) {
   validate(name, args)
-  scope.signal?.throwIfAborted()
+  checkGrant(scope)
+  const data = await perform(name, args, scope)
+  checkGrant(scope)
+  if (containsAccessKey(JSON.stringify(data))) fail('Access key detected. Browser data withheld.')
+  return data
+}
+
+async function perform(name, args, scope) {
   try {
     if (name === 'list_tabs') return await listTabs(scope)
     if (name === 'open_tab') {
@@ -543,7 +560,7 @@ export async function execute(name, args, scope) {
       // A scope with ownership tracking may have lost its grant while opening.
       const owned = scope.ownsPage !== undefined
       try {
-        scope.signal?.throwIfAborted()
+        checkGrant(scope)
         if (owned && scope.ownsPage(entry.page) !== true) fail('Tab not owned by this agent')
         if (!allowed(scope, url)) fail('URL not allowed')
         await entry.page.goto(url, {

@@ -1,6 +1,7 @@
 import http from 'node:http'
 import net from 'node:net'
 import { chmodSync, existsSync, lstatSync, unlinkSync } from 'node:fs'
+import { ActionError } from './actions.mjs'
 import { socketPath } from './state.mjs'
 
 export async function serveGateway(controller) {
@@ -22,22 +23,26 @@ export async function serveGateway(controller) {
     res.on('close', () => {
       if (!res.writableEnded) ac.abort()
     })
-    const write = (data) =>
+    const write = (data) => {
+      if (res.destroyed || res.writableEnded) return
       res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(data))
+    }
     try {
-      if (req.method !== 'POST' || req.url !== '/tool' || req.headers.origin) throw new Error('Недоступно')
+      const token = /^Bearer (ab1_[A-Za-z0-9_-]{43})$/.exec(req.headers.authorization ?? '')?.[1]
+      if (req.method !== 'POST' || req.url !== '/tool' || req.headers.origin !== undefined || !token)
+        return write({ error: 'Недоступно' })
       let bytes = 0,
         body = []
       for await (const chunk of req) {
         bytes += chunk.length
-        if (bytes > 65536) throw new Error('Слишком большой запрос')
+        if (bytes > 65536) return write({ error: 'Слишком большой запрос' })
         body.push(chunk)
       }
       const { name, args } = JSON.parse(Buffer.concat(body))
-      const token = /^Bearer (ab1_[A-Za-z0-9_-]{43})$/.exec(req.headers.authorization ?? '')?.[1]
       write({ data: await controller.external({ token, name, args }, ac.signal) })
     } catch (error) {
-      write({ error: error instanceof SyntaxError ? 'Ошибка запроса' : error.message.slice(0, 200) })
+      // Only fixed tool errors are public. Native failures may include URLs or profile data.
+      write({ error: error instanceof ActionError ? error.message : 'Проверьте запрос, ключ и передачу управления' })
     }
   })
   server.requestTimeout = 15000

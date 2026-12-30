@@ -8,22 +8,32 @@ import {
   nativeTheme,
   safeStorage,
   protocol,
+  powerMonitor,
 } from 'electron'
 import { join } from 'node:path'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
 import { takeProviderKey } from './providers.mjs'
 import { Controller } from './controller.mjs'
 import { DesktopWindows } from './desktop-windows.mjs'
+import { denyCertificates, denyPermissions, pauseAgents, unsafeLaunch } from './desktop-policy.mjs'
 import { checkUpdates } from './update-check.mjs'
 import { serveGateway } from './gateway.mjs'
 import { desktopDirectory, ensure, Store } from './state.mjs'
+import { prepareChromiumProfile } from './storage.mjs'
 
 process.umask(0o077)
 takeProviderKey()
 delete process.env.AGENT_BROWSER_KEY
+delete process.env.SSLKEYLOGFILE
 const smoke = process.argv.includes('--smoke')
+if (unsafeLaunch(app.commandLine, process.argv, smoke)) {
+  console.error('Запуск Ordn с отключённой защитой или внешней отладкой запрещён.')
+  process.exit(1)
+}
+app.commandLine.appendSwitch('site-per-process')
+denyCertificates(app)
 // The packaged browser encrypts cookies. Never reuse its profile with stock Electron.
 const dir = smoke ? mkdtempSync(join(tmpdir(), 'ab-shell-')) : desktopDirectory(app.isPackaged)
 const chrome = 'ordn://shell/desktop.html'
@@ -56,8 +66,13 @@ function serveShell(session) {
   })
 }
 const preload = fileURLToPath(new URL('./desktop-preload.cjs', import.meta.url))
-const userData = join(dir, 'chromium')
-mkdirSync(userData, { recursive: true, mode: 0o700 })
+let userData
+try {
+  userData = prepareChromiumProfile(dir, app.isPackaged)
+} catch {
+  dialog.showErrorBox('Ordn', 'Не удалось открыть профиль. Проверьте права на папку и версию сборки.')
+  process.exit(1)
+}
 app.setName('Agent Browser')
 app.setPath('userData', userData)
 app.setPath('sessionData', userData)
@@ -90,6 +105,7 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, finish)
 
 function connect() {
   const windows = controller.windows
+  let issuedKey
   // Coalesce bursts of provider tokens and MCP events without waking an
   // idle renderer. A view requested in the meantime already includes them.
   let progress, viewedThread
@@ -122,6 +138,7 @@ function connect() {
   ipcMain.on('browser:overlay', (event, open) => {
     if (!trusted(event)) return
     windows.overlay = open === true
+    if (!windows.overlay) issuedKey = undefined
     windows.layout(true)
   })
   ipcMain.handle('browser:command', async (event, msg) => {
@@ -135,15 +152,32 @@ function connect() {
         progress = null
         const view = controller.view(i, msg.thread, msg.known)
         viewedThread = view.threadId
-        return { value: { ...view, selected: s.selected, narrow: windows.narrow, finding: windows.finding } }
+        return {
+          value: {
+            ...view,
+            selected: s.selected,
+            narrow: windows.narrow,
+            finding: windows.finding,
+            packaged: app.isPackaged && process.platform === 'darwin',
+          },
+        }
       }
       ensure(msg.instance === i.id, 'Инстанс уже сменился')
       if (msg.op === 'copyKey') {
-        controller.store.lookup(msg.token)
+        const { key } = controller.store.lookup(msg.token)
+        ensure(windows.overlay && issuedKey?.id === key.id && issuedKey.session === s, 'Ключ уже скрыт')
         clipboard.writeText(msg.token)
         return {}
       }
-      const value = windowOps.has(msg.op) ? windows.command(msg) : await controller.call(i, msg)
+      if (msg.op === 'clearPersonalData') {
+        ensure(i.kind === 'protected' && windows.overlay)
+        return { value: await windows.clearPersonalData(s) }
+      }
+      const value = windowOps.has(msg.op) ? await windows.command(msg) : await controller.call(i, msg)
+      if (msg.op === 'key' || msg.op === 'create') {
+        const token = msg.op === 'key' ? value : value.token
+        issuedKey = token && { id: controller.store.lookup(token).key.id, session: s }
+      }
       // These controls always request a view when the command resolves.
       // Keep native changes synchronous and skip the redundant notification.
       if (['focusTab', 'closeTab', 'newTab', 'sidebar', 'find'].includes(msg.op)) windows.consumeUpdate()
@@ -264,20 +298,15 @@ function menu() {
 
 async function start() {
   await app.whenReady()
-  if (!smoke) {
-    const unsafe = [
-      'use-mock-keychain',
-      'ignore-certificate-errors',
-      'no-sandbox',
-      'disable-web-security',
-      'remote-debugging-port',
-      'remote-debugging-pipe',
-    ]
-    ensure(!unsafe.some((name) => app.commandLine.hasSwitch(name)), 'Запуск с отключённой защитой запрещён.')
-  }
   const encrypt = process.platform === 'darwin' && (!smoke || app.commandLine.hasSwitch('use-mock-keychain'))
   const store = encrypt ? await Store.openEncrypted(dir, safeStorage) : undefined
   controller = new Controller({ dir, store, WindowManager: DesktopWindows })
+  if (!smoke) {
+    const pause = () => {
+      if (!closing) void pauseAgents(controller)
+    }
+    for (const event of ['lock-screen', 'suspend', 'user-did-resign-active']) powerMonitor.on(event, pause)
+  }
   gateway = await serveGateway(controller)
   win = new BrowserWindow({
     title: 'Agent Browser',
@@ -296,6 +325,7 @@ async function start() {
       nodeIntegration: false,
       webviewTag: false,
       webSecurity: true,
+      devTools: false,
       navigateOnDragDrop: false,
       spellcheck: false,
       partition: 'chrome-ui',
@@ -306,8 +336,10 @@ async function start() {
   ui.setWindowOpenHandler(() => ({ action: 'deny' }))
   ui.on('will-navigate', (event) => event.preventDefault())
   ui.on('will-attach-webview', (event) => event.preventDefault())
-  ui.session.setPermissionRequestHandler((_w, _p, reply) => reply(false))
-  ui.session.setPermissionCheckHandler(() => false)
+  denyPermissions(ui.session)
+  ui.session.on('will-download', (event) => event.preventDefault())
+  ui.on('will-frame-navigate', (event) => event.preventDefault())
+  ui.on('will-redirect', (event) => event.preventDefault())
   ui.setZoomFactor(1)
   win.on('close', (event) => {
     if (!closing) {

@@ -2,6 +2,7 @@ import childProcess from 'node:child_process'
 import fs from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
+import { containsAccessKey } from './omnibox.mjs'
 
 const MAX_INPUT = 256 * 1024
 const MAX_OUTPUT = 128 * 1024
@@ -62,7 +63,10 @@ export function setTemporaryKey(value) {
 }
 function codexEnv() {
   const env = {}
-  for (const name of ['PATH', 'HOME', 'USER', 'TMPDIR', 'CODEX_HOME', 'LANG', 'SystemRoot', 'USERPROFILE']) {
+  // CLI launchers may resolve helpers via PATH. Never search the working directory.
+  const path = (process.env.PATH ?? '').split(delimiter).filter(isAbsolute).join(delimiter)
+  if (path) env.PATH = path
+  for (const name of ['HOME', 'USER', 'TMPDIR', 'CODEX_HOME', 'LANG', 'SystemRoot', 'USERPROFILE']) {
     if (process.env[name]) env[name] = process.env[name]
   }
   return env
@@ -81,10 +85,12 @@ export async function loginCodex() {
         stdio: 'ignore',
         timeout: 180000,
       })
-      const fail = () => bad(new ChatError('Вход не завершён. Можно выполнить codex login в терминале.'))
-      cli.once('error', fail)
-      cli.once('exit', (code) => (code === 0 ? ok() : fail()))
+      cli.once('error', bad)
+      cli.once('exit', (code) => (code === 0 ? ok() : bad()))
     })
+  } catch {
+    // Both synchronous spawn errors and error events can contain local paths.
+    throw new ChatError('Вход не завершён. Можно выполнить codex login в терминале.')
   } finally {
     loginActive = false
   }
@@ -120,15 +126,21 @@ function validate(messages, instructions) {
     throw new ChatError('Некорректная или слишком длинная история чата.')
   }
   let bytes = Buffer.byteLength(instructions)
-  return messages.map((message) => {
+  const input = []
+  for (const message of messages) {
     const { role, content } = message ?? {}
     if (!['user', 'assistant'].includes(role) || typeof content !== 'string' || !content.trim()) {
       throw new ChatError('Ожидаются текстовые сообщения пользователя или ассистента.')
     }
     bytes += Buffer.byteLength(content)
     if (bytes > MAX_INPUT) throw new ChatError('История превышает 256 КиБ. Начните новый чат.')
-    return { role, content }
-  })
+    input.push({ role, content })
+  }
+  // Restored history and previous assistant turns bypass the new-message check.
+  if (containsAccessKey(instructions) || input.some(({ content }) => containsAccessKey(content))) {
+    throw new ChatError('В запросе обнаружен ключ доступа. Начните новый чат без ключей.')
+  }
+  return input
 }
 
 async function* lines(source) {
@@ -163,13 +175,18 @@ const isAnswer = (item) => item.phase == null || item.phase === 'final_answer'
 async function* openai(input, instructions, signal) {
   const key = temporaryKey || inheritedKey || process.env.OPENAI_API_KEY?.trim()
   if (!key) throw new ChatError('Задайте OPENAI_API_KEY при запуске приложения.')
+  const model = process.env.OPENAI_MODEL?.trim() || 'gpt-5.4-mini'
+  if (containsAccessKey(model)) throw new ChatError('Проверьте имя модели OpenAI API.')
   const response = await fetch('https://api.openai.com/v1/responses', {
     method: 'POST',
     redirect: 'error',
+    credentials: 'omit',
+    referrerPolicy: 'no-referrer',
+    cache: 'no-store',
     signal,
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
     body: JSON.stringify({
-      model: process.env.OPENAI_MODEL?.trim() || 'gpt-5.4-mini',
+      model,
       input,
       instructions,
       stream: true,
@@ -185,15 +202,29 @@ async function* openai(input, instructions, signal) {
     if (response.status === 429) throw new ChatError('Достигнут лимит OpenAI API.')
     throw new ChatError('Ошибка OpenAI API (HTTP ' + response.status + ').')
   }
-  const skipped = new Set()
+  const answers = new Set()
   for await (const event of events(response.body)) {
-    if (event.type === 'response.output_item.added' && !isAnswer(event.item)) skipped.add(event.output_index)
+    if (event.type === 'response.output_item.added' || event.type === 'response.output_item.done') {
+      const { item, output_index: index } = event
+      if (!['message', 'reasoning'].includes(item?.type) || !Number.isInteger(index)) {
+        throw new ChatError('OpenAI API прислал неожиданный тип ответа.')
+      }
+      answers.delete(index)
+      if (
+        event.type === 'response.output_item.added' &&
+        item.type === 'message' &&
+        item.role === 'assistant' &&
+        isAnswer(item)
+      ) {
+        answers.add(index)
+      }
+    }
     if (event.type === 'response.completed') return
     if (['response.incomplete', 'response.failed', 'error'].includes(event.type)) {
       throw new ChatError('OpenAI API не завершил ответ.')
     }
     if (
-      !skipped.has(event.output_index) &&
+      answers.has(event.output_index) &&
       ['response.output_text.delta', 'response.refusal.delta'].includes(event.type)
     ) {
       yield event.delta
@@ -231,7 +262,13 @@ function isolatedThread(result) {
   if (
     result?.isolatedDynamicTools !== true ||
     result.modelProvider !== 'openai' ||
+    // Reject conflicting policy echoes even on a thread with no execution environments.
+    (result.approvalPolicy !== undefined && result.approvalPolicy !== 'never') ||
+    (result.sandbox !== undefined &&
+      (result.sandbox?.type !== 'readOnly' || result.sandbox.networkAccess !== false)) ||
     thread?.ephemeral !== true ||
+    (thread.modelProvider !== undefined && thread.modelProvider !== 'openai') ||
+    typeof thread.id !== 'string' ||
     !thread.id ||
     !empty(thread.environments) ||
     !empty(result.instructionSources)
@@ -278,9 +315,11 @@ async function* codex(input, instructions, signal) {
       signal.throwIfAborted()
       if (!line.trim()) continue
       const { id, method, result, error, params } = JSON.parse(line)
-      if (id != null) {
+      if (id !== undefined) {
         // Fail closed on server requests (tools, approvals, user input, MCP, etc.).
-        if (method || id !== pending || error || !result) throw new ChatError(CODEX_FAILURE)
+        if (method !== undefined || id !== pending || id > 3 || error || !result) {
+          throw new ChatError(CODEX_FAILURE)
+        }
         pending++
         if (id === 1) {
           send({ method: 'initialized', params: {} })
@@ -297,7 +336,7 @@ async function* codex(input, instructions, signal) {
           })
         } else if (id === 3) {
           turnId = result.turn?.id
-          if (!turnId) throw new ChatError(CODEX_FAILURE)
+          if (typeof turnId !== 'string' || !turnId) throw new ChatError(CODEX_FAILURE)
         }
         continue
       }
@@ -308,18 +347,21 @@ async function* codex(input, instructions, signal) {
       }
       if (params.turnId !== turnId) continue
       const item = params.item
-      if (method === 'item/started' && item?.type === 'agentMessage' && isAnswer(item)) streaming.add(item.id)
+      if (method === 'item/started' || method === 'item/completed') {
+        if (!['userMessage', 'agentMessage', 'reasoning', 'plan', 'contextCompaction'].includes(item?.type)) {
+          throw new ChatError(CODEX_FAILURE)
+        }
+        if (item.type !== 'agentMessage' || !isAnswer(item)) continue
+        if (typeof item.id !== 'string' || !item.id) throw new ChatError(CODEX_FAILURE)
+        if (method === 'item/started') streaming.add(item.id)
+        else {
+          streaming.delete(item.id)
+          if (!sent.has(item.id)) yield item.text
+        }
+      }
       if (method === 'item/agentMessage/delta' && streaming.has(params.itemId)) {
         sent.add(params.itemId)
         yield params.delta
-      }
-      if (
-        method === 'item/completed' &&
-        item?.type === 'agentMessage' &&
-        isAnswer(item) &&
-        !sent.has(item.id)
-      ) {
-        yield item.text
       }
     }
     throw new ChatError(CODEX_FAILURE)

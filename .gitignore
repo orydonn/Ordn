@@ -14,6 +14,8 @@ __pycache__/
 .agent-browser/
 instances.json
 instances.json.new
+instances.json.new-*
+.ordn-profile
 control.sock
 Partitions/
 .npmrc

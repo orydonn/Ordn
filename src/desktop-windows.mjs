@@ -2,6 +2,7 @@ import { WebContentsView, session, Menu, clipboard, dialog } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { Windows } from './browser.mjs'
 import { ElectronPage } from './electron-page.mjs'
+import { denyPermissions } from './desktop-policy.mjs'
 import { addressURL, shortcut } from './omnibox.mjs'
 import { webURL, agentURL, site, ensure } from './state.mjs'
 
@@ -9,10 +10,14 @@ const autoFillFields = new Set(['input-password', 'input-email', 'input-text', '
 
 // Login views never belong to the agent, even in an agent-controlled instance.
 const underAgentControl = (ctx) => ctx.s.enabled && !ctx.login
-const navigationDenied = (ctx) =>
-  underAgentControl(ctx)
+const requiresHTTPS = (ctx) => !!ctx.account || (ctx.s.instance.kind === 'protected' && !ctx.temporary)
+function navigationDenied(ctx, url) {
+  if (requiresHTTPS(ctx) && url?.startsWith('http:'))
+    return 'Переход по HTTP остановлен. Для входа нужен HTTPS.'
+  return underAgentControl(ctx)
     ? 'Сайт не разрешён агенту. Нажмите «Забрать управление».'
     : 'Нужна ссылка HTTP или HTTPS без логина и пароля.'
+}
 
 const guestPreferences = {
   sandbox: true,
@@ -21,6 +26,9 @@ const guestPreferences = {
   webviewTag: false,
   webSecurity: true,
   allowRunningInsecureContent: false,
+  devTools: false,
+  spellcheck: false,
+  enableWebSQL: false,
   navigateOnDragDrop: false,
   disableDialogs: true,
   disableHtmlFullscreenWindowResize: true,
@@ -29,6 +37,7 @@ const guestPreferences = {
 function tabSnapshot(tab) {
   const { id, page, address: url, committed, error, blank } = tab
   const wc = page?.webContents
+  const loading = wc?.isLoadingMainFrame() ?? false
   const host = url ? new URL(url).host : ''
   let grant
   if (committed && !error && !tab.ctx.account && tab.s.instance.kind !== 'protected') {
@@ -42,11 +51,12 @@ function tabSnapshot(tab) {
     id,
     grant,
     login: !!tab.ctx?.login,
+    temporary: !!tab.ctx?.temporary,
     host,
     url,
     title: blank ? 'Новая вкладка' : wc.getTitle().slice(0, 200) || host,
-    secure: !error && !!committed && committed === url && url.startsWith('https://'),
-    loading: wc?.isLoadingMainFrame() ?? false,
+    secure: !loading && !error && committed === url && url.startsWith('https://') && wc.getURL() === url,
+    loading,
     error,
     blank,
     back: wc?.navigationHistory.canGoBack() ?? false,
@@ -170,10 +180,12 @@ export class DesktopWindows extends Windows {
     this.stopped(i)
     s.enabled = false
     s.closing = Promise.resolve().then(async () => {
+      await s.clearing?.catch(() => {})
       for (const tab of [...s.tabs.values()]) this.dispose(tab)
       for (const ctx of s.contexts.values()) {
         this.policies.delete(ctx.key)
         ctx.partition.flushStorageData()
+        await ctx.partition.cookies.flushStore().catch(() => {})
       }
       for (const id of i.accountIds) this.leases.delete(id)
       this.sessions.delete(i.id)
@@ -218,30 +230,37 @@ export class DesktopWindows extends Windows {
     return scope
   }
   permitted(ctx, raw, navigation = true) {
-    if (this.policies.get(ctx.key) !== ctx || ctx.s.closing) return false
+    if (this.policies.get(ctx.key) !== ctx || ctx.s.closing || ctx.s.clearing) return false
     try {
       const controlled = underAgentControl(ctx)
       const url = controlled ? agentURL(raw) : webURL(raw)
+      if (requiresHTTPS(ctx) && url.protocol !== 'https:') return false
       if (!controlled || !navigation) return true
       return ctx.account ? ctx.account.origin === url.origin : ctx.s.instance.sites.includes(url.origin)
     } catch {
       return false
     }
   }
-  context(s, account, login = false) {
-    ensure(s && !s.closing)
+  context(s, account, login = false, temporary = false) {
+    ensure(s && !s.closing && !s.clearing)
     ensure(s.instance.kind !== 'protected' || (!account && !login), 'Здесь доступны только личные вкладки')
-    const profile = account?.id || ''
+    ensure(!temporary || s.instance.kind === 'protected')
+    const profile = temporary ? 'temporary' : account?.id || ''
     if (!login && s.contexts.has(profile)) return s.contexts.get(profile)
-    const key = account ? 'account-' + profile : 'instance-' + s.instance.id
+    const key = temporary
+      ? 'temporary-' + randomUUID()
+      : account
+        ? 'account-' + profile
+        : 'instance-' + s.instance.id
     ensure(!this.policies.has(key), 'Профиль занят')
-    const partition = session.fromPartition('persist:' + key)
+    const partition = session.fromPartition(temporary ? key : 'persist:' + key)
     const ctx = {
       key,
       partition,
       s,
       account,
       login,
+      temporary,
       pages: () => {
         const pages = []
         for (const t of s.tabs.values()) {
@@ -270,9 +289,7 @@ export class DesktopWindows extends Windows {
       const internal = !navigation && /^(data|blob):/.test(url)
       done({ cancel: !policy || (!internal && !this.permitted(policy, url, navigation)) })
     })
-    partition.setPermissionRequestHandler((_contents, _permission, respond) => respond(false))
-    partition.setPermissionCheckHandler(() => false)
-    partition.setDevicePermissionHandler(() => false)
+    denyPermissions(partition)
     partition.removeAllListeners('will-download')
     partition.on('will-download', (event) => {
       event.preventDefault()
@@ -281,7 +298,7 @@ export class DesktopWindows extends Windows {
     return ctx
   }
   makeTab(s, activate = true, ctx = null) {
-    ensure(s && !s.closing && (!ctx || (ctx.s === s && this.policies.get(ctx.key) === ctx)))
+    ensure(s && !s.closing && !s.clearing && (!ctx || (ctx.s === s && this.policies.get(ctx.key) === ctx)))
     // The shell renders empty tabs. Only navigation or an agent needs a guest.
     const tab = { id: randomUUID(), page: null, s, ctx, blank: true, address: '', committed: '', error: '' }
     s.tabs.set(tab.id, tab)
@@ -309,7 +326,7 @@ export class DesktopWindows extends Windows {
     const navigate = (e) => {
       if (this.permitted(ctx, e.url)) return
       e.preventDefault()
-      if (e.isMainFrame && live() && tab === this.selected) this.send('notice', navigationDenied(ctx))
+      if (e.isMainFrame && live() && tab === this.selected) this.send('notice', navigationDenied(ctx, e.url))
     }
     wc.on('will-frame-navigate', navigate)
     wc.on('will-redirect', navigate)
@@ -330,7 +347,12 @@ export class DesktopWindows extends Windows {
     })
     const committed = (_event, value, isMainFrame = true) => {
       if (!live() || isMainFrame === false) return
-      if (!this.permitted(ctx, value, false)) return
+      if (!this.permitted(ctx, value, false)) {
+        tab.committed = ''
+        tab.error = navigationDenied(ctx, value)
+        changed()
+        return
+      }
       tab.blank = false
       tab.error = ''
       tab.address = tab.committed = value
@@ -350,7 +372,10 @@ export class DesktopWindows extends Windows {
     wc.on('did-fail-load', (_e, code, _message, _url, isMainFrame) => {
       if (!live() || !isMainFrame || code === -3) return
       if (_url && this.permitted(ctx, _url, false)) tab.address = _url
-      tab.error = code === -20 ? navigationDenied(ctx) : 'Проверьте адрес и подключение к интернету.'
+      if (code <= -200 && code >= -299)
+        tab.error = 'Сертификат сайта не прошёл проверку. Вход заблокирован. Проверьте адрес и дату на Mac.'
+      else
+        tab.error = code === -20 ? navigationDenied(ctx, _url) : 'Проверьте адрес и подключение к интернету.'
       changed()
     })
     wc.on('render-process-gone', () => {
@@ -397,6 +422,9 @@ export class DesktopWindows extends Windows {
       if (
         process.platform === 'darwin' &&
         !underAgentControl(ctx) &&
+        !ctx.temporary &&
+        !tab.error &&
+        !wc.isLoadingMainFrame() &&
         params.isEditable &&
         autoFillFields.has(params.formControlType) &&
         tab.committed.startsWith('https://') &&
@@ -444,7 +472,7 @@ export class DesktopWindows extends Windows {
     this.update(current)
   }
   openIn(ctx, url, activate) {
-    ensure(this.permitted(ctx, url), navigationDenied(ctx))
+    ensure(this.permitted(ctx, url), navigationDenied(ctx, url))
     const tab = this.makeTab(ctx.s, activate, ctx)
     try {
       this.load(tab, url)
@@ -456,7 +484,7 @@ export class DesktopWindows extends Windows {
   }
   load(tab, url) {
     tab.ctx ??= this.context(tab.s)
-    ensure(this.permitted(tab.ctx, url), navigationDenied(tab.ctx))
+    ensure(this.permitted(tab.ctx, url), navigationDenied(tab.ctx, url))
     const wc = this.ensurePage(tab).webContents
     tab.snapshot = null
     tab.blank = false
@@ -510,6 +538,65 @@ export class DesktopWindows extends Windows {
     if (page && !page.isClosed()) page.webContents.stopFindInPage('clearSelection')
     this.finding = false
   }
+  // Only an explicit address-bar submission can open HTTP outside the personal
+  // partition. Never replay a form, a redirect or an embedded request here.
+  async openTemporary(s, url) {
+    ensure(s.instance.kind === 'protected' && !this.confirming && !this.overlay)
+    const selected = s.selected
+    this.confirming = true
+    try {
+      const { response } = await dialog.showMessageBox(this.win, {
+        type: 'warning',
+        message: 'Открыть сайт без шифрования?',
+        detail:
+          new URL(url).origin +
+          '\n\nOrdn откроет сайт отдельно от личных аккаунтов. Адрес и содержимое могут видеть другие участники сети. Не вводите пароли или коды.',
+        buttons: ['Отмена', 'Открыть во временной вкладке'],
+        defaultId: 0,
+        cancelId: 0,
+      })
+      if (response !== 1 || this.active !== s || selected !== s.selected || this.overlay) return
+      return this.openIn(this.context(s, null, false, true), url, true)
+    } finally {
+      this.confirming = false
+    }
+  }
+  async clearPersonalData(s) {
+    ensure(s === this.active && s.instance.kind === 'protected' && this.overlay && !s.closing && !s.clearing)
+    const { response } = await dialog.showMessageBox(this.win, {
+      type: 'warning',
+      message: 'Удалить данные сайтов в «Только я»?',
+      detail:
+        'Личные вкладки закроются. Несохранённые данные исчезнут, на сайтах потребуется войти заново. Чаты Ordn, пароли в Связке ключей и другие профили сохранятся.',
+      buttons: ['Отмена', 'Закрыть вкладки и удалить'],
+      defaultId: 0,
+      cancelId: 0,
+    })
+    if (response !== 1) return false
+    ensure(s === this.active && !s.closing && !s.clearing && this.overlay)
+    // Include a persistent partition even when no page has been opened since launch.
+    this.context(s)
+    s.clearing = Promise.resolve().then(async () => {
+      this.endFind()
+      s.selected = 'chat'
+      for (const tab of [...s.tabs.values()]) this.dispose(tab)
+      for (const { partition } of s.contexts.values()) {
+        await partition.closeAllConnections()
+        await partition.clearAuthCache()
+        await partition.clearData()
+        await partition.cookies.flushStore()
+      }
+    })
+    try {
+      await s.clearing
+      return true
+    } catch {
+      throw new Error('Не удалось полностью очистить данные сайтов. Повторите попытку.')
+    } finally {
+      s.clearing = null
+      if (!s.closing) this.makeTab(s)
+    }
+  }
   command(msg) {
     const s = this.active
     const tab = this.selected
@@ -517,6 +604,8 @@ export class DesktopWindows extends Windows {
     switch (msg.op) {
       case 'navigate': {
         const url = addressURL(msg.value)
+        if (s.instance.kind === 'protected' && !tab?.ctx?.temporary && url.startsWith('http:'))
+          return this.openTemporary(s, url)
         if (!tab) return this.openIn(this.context(s), url, true)
         this.load(tab, url)
         return tab.id

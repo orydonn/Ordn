@@ -56,8 +56,13 @@ function prepareSource() {
 }
 
 async function configureFuses(target) {
-  const { flipFuses, getCurrentFuseWire, FuseVersion, FuseV1Options: fuse, FuseState } =
-    await import('@electron/fuses')
+  const {
+    flipFuses,
+    getCurrentFuseWire,
+    FuseVersion,
+    FuseV1Options: fuse,
+    FuseState,
+  } = await import('@electron/fuses')
   // Review new fuses explicitly when upgrading Electron. Encrypted cookie
   // profiles must never be opened with cookie encryption disabled again.
   const policy = {
@@ -121,7 +126,11 @@ async function buildApp() {
     env,
   })
   process.stdout.write(report)
-  if (!report.includes('Desktop checks passed.') || !report.includes('Encrypted store reopened.'))
+  if (
+    !['Desktop checks passed.', 'Encrypted store reopened.', 'Encrypted cookie verified.'].every((item) =>
+      report.includes(item),
+    )
+  )
     throw new Error('Проверка сборки не завершилась')
   console.log(target)
 }

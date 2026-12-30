@@ -7,9 +7,11 @@ import { join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { denyCertificates } from '../src/desktop-policy.mjs'
 
 if (process.versions.electron) {
   const { app } = await import('electron')
+  denyCertificates(app)
   app.dock?.hide()
   app.enableSandbox()
   app.on('window-all-closed', () => {})
@@ -37,7 +39,7 @@ if (process.versions.electron) {
         [
           '--user-data-dir=' + dir,
           '--disable-background-networking',
-          '--host-resolver-rules=MAP * ~NOTFOUND',
+          '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
           '--no-proxy-server',
           fileURLToPath(import.meta.url),
         ],
@@ -211,10 +213,57 @@ async function verify() {
   await windows.start(i)
   assert.equal(info().title, 'Background')
   await checkAutoFill(windows, wc, origin)
+  if (process.platform === 'darwin') await checkUntrustedCertificate(windows, i)
   await windows.close()
   assert.equal(s.tabs.size, 0)
   assert.equal(windows.activeView, null)
   win.destroy()
+}
+
+async function checkUntrustedCertificate(windows, instance) {
+  const { readFile } = await import('node:fs/promises')
+  const { createServer } = await import('node:https')
+  const dir = await mkdtemp(join(tmpdir(), 'ordn-tls-'))
+  const certificate = join(dir, 'test.crt')
+  const key = join(dir, 'test.key')
+  let server
+  try {
+    await promisify(execFile)('/usr/bin/openssl', [
+      'req',
+      '-new',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-nodes',
+      '-days',
+      '1',
+      '-subj',
+      '/CN=localhost',
+      '-keyout',
+      key,
+      '-out',
+      certificate,
+    ])
+    let requests = 0
+    server = createServer({ cert: await readFile(certificate), key: await readFile(key) }, (_req, res) => {
+      requests++
+      res.end('unexpected')
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const locked = { ...instance, id: 'tls-test', kind: 'protected', sites: [] }
+    await windows.start(locked)
+    windows.command({ op: 'navigate', value: 'https://127.0.0.1:' + server.address().port + '/' })
+    await once(windows.selected.page.webContents, 'did-stop-loading')
+    const [tab] = windows.webTabs(locked)
+    assert.match(tab.error, /Сертификат/)
+    assert.equal(tab.secure, false)
+    assert.equal(windows.activeView, null)
+    assert.equal(requests, 0)
+  } finally {
+    server?.close()
+    await rm(dir, { recursive: true, force: true })
+  }
 }
 
 async function checkAutoFill(windows, wc, origin) {
@@ -267,10 +316,10 @@ async function checkAutoFill(windows, wc, origin) {
     assert.equal(isolated.focusedFrame, isolated.mainFrame)
     assert.equal(menu(isolated, { frame: wc.mainFrame }), undefined)
     assert.equal(menu(isolated), expected(isolated))
-    await isolated.loadURL('http://demo.invalid/login')
-    await isolated.executeJavaScript('document.querySelector("input").focus()')
-    assert.equal(isolated.focusedFrame, isolated.mainFrame)
-    assert.equal(menu(isolated), undefined)
+    assert.equal(windows.permitted(login, 'http://demo.invalid/login'), false)
+    assert.equal(windows.permitted(login, 'http://demo.invalid/script', false), false)
+    assert.throws(() => windows.command({ op: 'navigate', value: 'http://demo.invalid/login' }), /HTTPS/)
+    assert.equal(menu(isolated, { pageURL: 'http://demo.invalid/login' }), undefined)
   } finally {
     Menu.prototype.popup = original
     s.enabled = true

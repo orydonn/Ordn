@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { webURL, agentURL, ensure } from './state.mjs'
+import { webURL, agentURL, ensure, canAutomate, agentFor } from './state.mjs'
 
 // Electron shares Windows.scope but ships without Playwright. Keep chromiumPath() synchronous.
 const require = createRequire(import.meta.url)
@@ -175,7 +175,7 @@ export class Windows {
       await old.chat.bringToFront()
       return
     }
-    const accounts = this.store.data.accounts.filter((a) => i.accountIds.includes(a.id))
+    const accounts = this.accounts(i)
     for (const a of accounts)
       ensure(
         !this.leases.has(a.id) && !this.logins.has(a.id),
@@ -298,6 +298,7 @@ export class Windows {
   }
   async context(s, account) {
     if (!account) return s.contexts.get('')
+    ensure(canAutomate(s.instance))
     const id = account.id
     if (!s.contexts.has(id)) {
       const pending = launch(this.dir('accounts', id), { headless: this.headless })
@@ -316,7 +317,7 @@ export class Windows {
     return s.contexts.get(id)
   }
   accounts(i) {
-    return this.store.data.accounts.filter((a) => i.accountIds.includes(a.id))
+    return canAutomate(i) ? this.store.data.accounts.filter((a) => i.accountIds.includes(a.id)) : []
   }
   // Human navigation has its own IDs, independent of expiring agent grants.
   webTabs(i) {
@@ -385,13 +386,22 @@ export class Windows {
   }
   scope(i, signal, owner) {
     const s = this.sessions.get(i.id)
-    const accounts = this.accounts(i)
-    const accountFor = (u) => accounts.find((a) => a.origin === u.origin)
     // Taking control ends the previous grant, even if access is immediately restored.
-    const grant = s?.owners
-    const currentGrant = () =>
-      i.kind !== 'protected' && s?.enabled && s.owners === grant && !s.closing && this.sessions.get(i.id) === s
+    // A scope created while disabled must not become live on a later grant.
+    const granted = () =>
+      canAutomate(i) && s?.instance === i && s.enabled === true && !s.closing && this.sessions.get(i.id) === s
+    const grant = granted() && s.owners
+    const actor = grant && agentFor(i, owner)
+    const currentGrant = () => !!actor && granted() && s.owners === grant && agentFor(i, owner) === actor
     const active = () => currentGrant() && !signal.aborted
+    const accounts = active() ? this.accounts(i) : []
+    const accountFor = (u) => accounts.find((a) => a.origin === u.origin)
+    const inSession = (ctx, id) =>
+      ctx &&
+      s.contexts.get(id) === ctx &&
+      !ctx.login &&
+      !ctx.temporary &&
+      (!ctx.s || (ctx.s === s && (ctx.account?.id ?? '') === id))
     // Only rollback of a page created by this command can outlive its signal.
     const created = new WeakSet()
     const unattended = (page) =>
@@ -410,27 +420,27 @@ export class Windows {
     }
     return {
       allowURL,
+      isActive: active,
       signal,
       owner,
       ownsPage: (page) => !!(active() && owner && grant.get(page) === owner),
       canDiscardOpening: (page) =>
         !!(currentGrant() && owner && created.has(page) && grant.get(page) === owner && unattended(page)),
-      accounts: accounts.map(({ origin, name }) => ({ origin, name })),
+      get accounts() {
+        if (!active()) return []
+        return accounts.filter((a) => allowURL(a.origin)).map(({ origin, name }) => ({ origin, name }))
+      },
       pages: () => {
         if (!active()) return []
         const list = []
         for (const [id, ctx] of s.contexts) {
-          if (!ctx.pages) continue
+          if (!ctx.pages || !inSession(ctx, id)) continue
+          const account = id && accounts.find((a) => a.id === id)
+          if (id && !account) continue
           for (const page of ctx.pages()) {
             if (page === s.chat || !allowURL(page.url())) continue
             const origin = new URL(page.url()).origin
-            if (id ? accounts.some((a) => a.id === id && a.origin === origin) : i.sites.includes(origin))
-              list.push(
-                entry(
-                  page,
-                  accounts.find((a) => a.id === id),
-                ),
-              )
+            if (account ? account.origin === origin : i.sites.includes(origin)) list.push(entry(page, account))
           }
         }
         return list
@@ -441,10 +451,11 @@ export class Windows {
         ensure(choices.length <= 1 && (!name || choices.length === 1), 'Укажите конкретный аккаунт')
         const ctx = await this.context(s, choices[0])
         signal.throwIfAborted()
-        ensure(currentGrant(), 'Управление отозвано')
+        const valid = () => currentGrant() && inSession(ctx, choices[0]?.id ?? '')
+        ensure(valid(), 'Управление отозвано')
         const page = await ctx.newPage()
         // newPage cannot be interrupted. Never claim a late page after cancellation.
-        ensure(currentGrant() && !grant.has(page), 'Управление отозвано')
+        ensure(valid() && !grant.has(page), 'Управление отозвано')
         if (signal.aborted) {
           if (owner && unattended(page)) await page.close().catch(() => {})
           signal.throwIfAborted()

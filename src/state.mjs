@@ -13,6 +13,12 @@ export const socketPath = (dir) => join(dir, 'control.sock')
 export const ensure = (condition, message = 'Недопустимый запрос') => {
   if (!condition) throw new Error(message)
 }
+export const canAutomate = (i) => i?.kind === 'personal' || i?.kind === 'agent'
+const activeKey = (key) => Number.isSafeInteger(key.until) && key.until > Date.now()
+export function agentFor(i, owner) {
+  if (!canAutomate(i) || typeof owner !== 'string') return
+  return i.keys.find((k) => k.id === owner && activeKey(k)) || i.threads.find((t) => t.id === owner)
+}
 export function label(value) {
   ensure(
     typeof value === 'string' && value.trim().length && value.length <= 70,
@@ -52,12 +58,40 @@ export function site(value) {
 }
 export const digest = (s) => createHash('sha256').update(s).digest('hex')
 const thread = (title) => ({ id: randomUUID(), name: title, messages: [] })
+
+// Partition names, chat drafts and command owners all depend on unique IDs.
+// Check restored records before a window can borrow another profile's identity.
+function checkIdentities(data) {
+  const ids = new Set()
+  const invalid = 'Некорректные данные профилей Ordn'
+  const check = (item) => {
+    const id = item?.id
+    ensure(
+      typeof id === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id) && !ids.has(id),
+      invalid,
+    )
+    ids.add(id)
+  }
+  for (const account of data.accounts) check(account)
+  for (const i of data.instances) {
+    check(i)
+    ensure([i.keys, i.threads, i.sites, i.accountIds].every(Array.isArray) && i.threads.length, invalid)
+    ensure(
+      canAutomate(i) || (i.kind === 'protected' && !i.keys.length && !i.sites.length && !i.accountIds.length),
+      invalid,
+    )
+    for (const key of i.keys) check(key)
+    for (const t of i.threads) check(t)
+  }
+}
+
 export class Store {
   #write
   static async openEncrypted(dir = home, safeStorage) {
-    return new Store(dir, await encryptedFile(dir, safeStorage))
+    return new Store(dir, await encryptedFile(dir, safeStorage, checkIdentities))
   }
   constructor(dir = home, file = plainFile(dir)) {
+    checkIdentities(file.data)
     this.dir = dir
     this.path = file.path
     this.data = file.data
@@ -94,7 +128,7 @@ export class Store {
       id: randomUUID(),
       name: label(name),
       kind,
-      accountIds,
+      accountIds: [...accountIds],
       sites: [...new Set(sites.map(site))],
       keys: [],
       threads: [thread('Агент 1')],
@@ -111,9 +145,9 @@ export class Store {
     return value.id
   }
   issue(i, name) {
-    ensure(i.kind !== 'protected', 'Для этого профиля нельзя выпускать ключи')
+    ensure(canAutomate(i) && this.instance(i.id) === i, 'Для этого профиля нельзя выпускать ключи')
     const plain = 'ab1_' + randomBytes(32).toString('base64url')
-    i.keys = i.keys.filter((k) => k.until > Date.now())
+    i.keys = i.keys.filter(activeKey)
     ensure(i.keys.length < 30, 'Слишком много ключей')
     i.keys.push({
       id: randomUUID(),
@@ -125,10 +159,11 @@ export class Store {
     return plain
   }
   lookup(plain) {
-    ensure(/^ab1_[a-zA-Z0-9_-]{43}$/.test(plain), 'Ключ недействителен')
+    ensure(typeof plain === 'string' && /^ab1_[a-zA-Z0-9_-]{43}$/.test(plain), 'Ключ недействителен')
     const hash = digest(plain)
     for (const i of this.data.instances) {
-      const key = i.keys.find((k) => k.hash === hash && k.until > Date.now())
+      if (!canAutomate(i)) continue
+      const key = i.keys.find((k) => k.hash === hash && activeKey(k))
       if (key) return { i, key }
     }
     throw new Error('Ключ недействителен')

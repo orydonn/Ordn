@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import childProcess from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
-import { join, resolve } from 'node:path'
+import { delimiter, join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { listProviders, loginCodex, streamChat } from '../src/providers.mjs'
 
@@ -14,6 +14,12 @@ const messages = [
 ]
 const api = { provider: 'openai', messages, instructions: 'Return JSON.' }
 const cli = { ...api, provider: 'codex' }
+const withMetadata = messages.map((message) => ({
+  ...message,
+  url: 'https://private.invalid/',
+  cookies: 'private-cookie',
+  account: 'private-account',
+}))
 const collect = async (request) => Array.fromAsync(streamChat(request))
 const executable = process.platform === 'win32' ? 'codex.exe' : 'codex'
 
@@ -111,11 +117,28 @@ test('login and chat recheck the executable before launch and update discovery',
   files.add(file)
   await loginCodex()
   assert.deepEqual(spawn.mock.calls[0].arguments.slice(0, 2), [file, ['login']])
+  assert.deepEqual(spawn.mock.calls[0].arguments[2].env, { PATH: process.env.PATH })
   assert.equal(listProviders()[0].available, true)
   files.delete(file)
   await assert.rejects(collect(cli), /CLI не найден/)
   assert.equal(spawn.mock.callCount(), 1)
   assert.equal(listProviders()[0].available, false)
+})
+
+test('login hides synchronous and asynchronous CLI errors and releases the login lock', async (t) => {
+  mockEnvironment(t)
+  let sync = true
+  t.mock.method(childProcess, 'spawn', () => {
+    const error = new Error('test-secret')
+    if (sync) throw error
+    const child = new EventEmitter()
+    queueMicrotask(() => child.emit('error', error))
+    return child
+  })
+  const safe = (err) => /Вход не завершён/.test(err.message) && !err.message.includes('test-secret')
+  await assert.rejects(loginCodex(), safe)
+  sync = false
+  await assert.rejects(loginCodex(), safe)
 })
 
 test('bad input, oversize requests, and pre-cancelled prompts cannot start a request', async (t) => {
@@ -126,6 +149,22 @@ test('bad input, oversize requests, and pre-cancelled prompts cannot start a req
   await assert.rejects(collect({ ...api, instructions: 'x'.repeat(262145) }), /256/)
   await assert.rejects(collect({ ...api, signal: AbortSignal.abort() }), { name: 'AbortError' })
   assert.equal(fetch.mock.callCount(), 0)
+})
+
+test('keys in restored history, instructions or API model never reach a provider', async (t) => {
+  mockEnvironment(t)
+  const fetch = t.mock.method(globalThis, 'fetch', () => assert.fail())
+  const spawn = t.mock.method(childProcess, 'spawn', () => assert.fail())
+  const key = 'ab1_' + 'X'.repeat(43)
+  for (const request of [api, cli]) {
+    const history = [{ role: 'assistant', content: key }, ...messages]
+    await assert.rejects(collect({ ...request, messages: history }), /ключ доступа/)
+    await assert.rejects(collect({ ...request, instructions: '%73k-' + 'A'.repeat(32) }), /ключ доступа/)
+  }
+  process.env.OPENAI_MODEL = key
+  await assert.rejects(collect(api), /имя модели/)
+  assert.equal(fetch.mock.callCount(), 0)
+  assert.equal(spawn.mock.callCount(), 0)
 })
 
 function response(events) {
@@ -142,21 +181,39 @@ function response(events) {
   )
 }
 
+const answer = {
+  type: 'response.output_item.added',
+  output_index: 1,
+  item: { type: 'message', role: 'assistant' },
+}
+
 test('Responses API streams UTF-8 once, ignores commentary and explicitly requests no tools or storage', async (t) => {
   mockEnvironment(t)
+  // Keep the captured startup key scoped to this test's module instance.
+  const desktop = await import('../src/providers.mjs?desktop')
+  desktop.takeProviderKey()
+  assert.equal(process.env.OPENAI_API_KEY, undefined)
   const fetch = t.mock.method(globalThis, 'fetch', async () =>
     response([
-      { type: 'response.output_item.added', output_index: 0, item: { phase: 'commentary' } },
+      { type: 'response.output_text.delta', output_index: 1, delta: 'skip' },
+      { ...answer, output_index: 0, item: { ...answer.item, phase: 'commentary' } },
       { type: 'response.output_text.delta', output_index: 0, delta: 'skip' },
+      answer,
       { type: 'response.output_text.delta', output_index: 1, delta: 'Прив' },
       { type: 'response.output_text.delta', output_index: 1, delta: 'ет!' },
+      { ...answer, type: 'response.output_item.done' },
+      { type: 'response.output_text.delta', output_index: 1, delta: 'skip' },
       { type: 'response.completed' },
     ]),
   )
-  assert.deepEqual(await collect(api), ['Прив', 'ет!'])
+  const text = await Array.fromAsync(desktop.streamChat({ ...api, messages: withMetadata }))
+  assert.deepEqual(text, ['Прив', 'ет!'])
   const [url, options] = fetch.mock.calls[0].arguments
   assert.equal(url, 'https://api.openai.com/v1/responses')
   assert.equal(options.redirect, 'error')
+  assert.equal(options.credentials, 'omit')
+  assert.equal(options.referrerPolicy, 'no-referrer')
+  assert.equal(options.cache, 'no-store')
   assert.equal(options.headers.Authorization, 'Bearer test-secret')
   const body = JSON.parse(options.body)
   assert.equal(body.instructions, api.instructions)
@@ -169,14 +226,15 @@ test('Responses API streams UTF-8 once, ignores commentary and explicitly reques
 test('Responses API rejects partial, failed, oversized and unauthenticated responses with safe diagnostics', async (t) => {
   mockEnvironment(t)
   const replies = [
-    response([{ type: 'response.output_text.delta', delta: 'partial' }]),
+    response([answer, { type: 'response.output_text.delta', output_index: 1, delta: 'partial' }]),
     response([{ type: 'response.failed', message: 'test-secret' }]),
-    response([{ type: 'response.output_text.delta', delta: 'x'.repeat(131073) }]),
+    response([{ ...answer, item: { type: 'function_call', arguments: 'test-secret' } }]),
+    response([answer, { type: 'response.output_text.delta', output_index: 1, delta: 'x'.repeat(131073) }]),
     new Response('test-secret', { status: 401 }),
     new Response('test-secret', { status: 429 }),
   ]
   t.mock.method(globalThis, 'fetch', async () => replies.shift())
-  for (const match of [/прервался/, /не завершил/, /128/, /ключ/, /лимит/]) {
+  for (const match of [/прервался/, /не завершил/, /неожиданный/, /128/, /ключ/, /лимит/]) {
     await assert.rejects(
       collect(api),
       (error) => match.test(error.message) && !error.message.includes('test-secret'),
@@ -207,6 +265,8 @@ function mockCodex(t, { override = {}, onTurn } = {}) {
           thread,
           instructionSources: [],
           modelProvider: 'openai',
+          approvalPolicy: 'never',
+          sandbox: { type: 'readOnly', networkAccess: false },
           ...override,
         },
       })
@@ -232,19 +292,32 @@ test('Codex uses a private, ephemeral thread and streams only the matching answe
       send('item/agentMessage/delta', { itemId: 'b', delta: 'one' })
       send('item/agentMessage/delta', { itemId: 'b', delta: 'two' })
       send('item/completed', { item: { ...item, text: 'onetwo' } })
+      send('item/agentMessage/delta', { itemId: 'b', delta: 'skip' })
       send('turn/completed', { turn: { id: 'turn', status: 'completed' } })
     },
   })
-  assert.deepEqual(await collect(cli), ['one', 'two'])
+  const bin = resolve('mock-bin')
+  const home = resolve('mock-codex-home')
+  Object.assign(process.env, {
+    PATH: ['', bin, '.', 'relative'].join(delimiter),
+    CODEX_HOME: home,
+    AGENT_BROWSER_HOME: 'private-profile',
+    AGENT_BROWSER_KEY: 'private-key',
+    NODE_OPTIONS: 'private-options',
+    OPENAI_BASE_URL: 'https://private.invalid/',
+  })
+  assert.deepEqual(await collect({ ...cli, messages: withMetadata }), ['one', 'two'])
   const [, args, options] = spawn.mock.calls[0].arguments
   assert.deepEqual(args, ['app-server', '--stdio', '--forced-login-method', 'chatgpt'])
   assert.equal(options.shell, false)
-  assert.doesNotMatch(JSON.stringify(options.env), /test-secret|never-forward/)
+  assert.deepEqual(options.env, { PATH: bin, CODEX_HOME: home })
   assert.deepEqual(
     requests.map((r) => r.method),
     ['initialize', 'initialized', 'thread/start', 'turn/start'],
   )
   const params = requests[2].params
+  assert.equal(params.approvalPolicy, 'never')
+  assert.equal(params.sandbox, 'read-only')
   assert.equal(params.developerInstructions, cli.instructions)
   assert.equal(params.isolatedDynamicTools, true)
   assert.equal(params.ephemeral, true)
@@ -255,6 +328,11 @@ test('Codex uses a private, ephemeral thread and streams only the matching answe
 
 for (const override of [
   { isolatedDynamicTools: false },
+  { modelProvider: 'other' },
+  { approvalPolicy: 'on-request' },
+  { sandbox: { type: 'workspaceWrite', networkAccess: false } },
+  { sandbox: { type: 'readOnly', networkAccess: true } },
+  { thread: { id: 'x', ephemeral: false, environments: [] } },
   { thread: { id: 'x', ephemeral: true, environments: ['local'] } },
   { instructionSources: ['local'] },
 ]) {
@@ -280,6 +358,26 @@ test('Codex refuses tool requests and never leaks server error payloads', async 
     (err) => /Codex/.test(err.message) && !err.message.includes('test-secret'),
   )
   assert.equal(requests.length, 4)
+})
+
+test('Codex stops on unexpected tool activity even without an approval request', async (t) => {
+  const { child } = mockCodex(t, {
+    onTurn(emit) {
+      emit({
+        method: 'item/started',
+        params: { threadId: 'thread', turnId: 'turn', item: { type: 'mcpToolCall', name: 'test-secret' } },
+      })
+      emit({
+        method: 'turn/completed',
+        params: { threadId: 'thread', turn: { id: 'turn', status: 'completed' } },
+      })
+    },
+  })
+  await assert.rejects(
+    collect(cli),
+    (err) => /Codex/.test(err.message) && !err.message.includes('test-secret'),
+  )
+  assert.equal(child.kill.mock.callCount(), 1)
 })
 
 test('Codex stops the subprocess if the user cancels an active turn', async (t) => {
